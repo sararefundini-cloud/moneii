@@ -1,0 +1,70 @@
+﻿Severity,Check Id,Check Name,Record Type,Record Id,Employee Id,Department,Detected Value,Expected Rule,Suggested Fix
+High,DQ-01,Possible duplicate employee,employee,E00342,E00342,Advisor Relations,Matches E00314 (Hannah Jackson),One person = one employee_id,Merge the records and keep the oldest employee_id.
+High,DQ-01,Possible duplicate employee,employee,E00343,E00343,Donor Services,Matches E00130 (Connor Mensah),One person = one employee_id,Merge the records and keep the oldest employee_id.
+High,DQ-02,Terminated employee still Active,employee,E00030,E00030,Donor Services,"status Active, termination_date 2025-10-17",Active employees have no termination_date,Correct status; check payroll and system access.
+High,DQ-02,Terminated employee still Active,employee,E00137,E00137,IT,"status Active, termination_date 2025-10-18",Active employees have no termination_date,Correct status; check payroll and system access.
+High,DQ-04,Manager is a terminated employee,employee,E00031,E00031,Contributions Processing,manager E00034 terminated 2023-01-25,Active employees report to active managers,Reassign the manager.
+High,DQ-04,Manager is a terminated employee,employee,E00301,E00301,Contributions Processing,manager E00034 terminated 2023-01-25,Active employees report to active managers,Reassign the manager.
+High,DQ-05,Hire date after termination date,employee,E00160,E00160,Donor Services,hire 2024-03-02 > termination 2024-02-02,hire_date <= termination_date,Correct the date or the rehire record.
+High,DQ-05,Hire date after termination date,employee,E00202,E00202,Donor Services,hire 2025-01-20 > termination 2025-01-01,hire_date <= termination_date,Correct the date or the rehire record.
+High,DQ-06,Pay rate outside position range,employee,E00018,E00018,Compliance,89600 vs range 62000.0-80000,pay_min <= pay_rate <= pay_max,Correct the rate or approve an exception.
+High,DQ-06,Pay rate outside position range,employee,E00155,E00155,Donor Services,16.35 vs range 19.0-23,pay_min <= pay_rate <= pay_max,Correct the rate or approve an exception.
+High,DQ-06,Pay rate outside position range,employee,E00292,E00292,Donor Services,30.25 vs range 22.0-27,pay_min <= pay_rate <= pay_max,Correct the rate or approve an exception.
+High,DQ-07,Missing FLSA status,employee,E00122,E00122,Contributions Processing,flsa_status blank,Every employee is Exempt or Non-exempt,Classify the job and update the record.
+High,DQ-07,Missing FLSA status,employee,E00312,E00312,Contributions Processing,flsa_status blank,Every employee is Exempt or Non-exempt,Classify the job and update the record.
+High,DQ-10,Exempt employee paid hourly,employee,E00037,E00037,IT,"Exempt, Hourly $31.0",Exempt employees are salaried,Reclassify or convert to salary.
+High,DQ-11,Position ID not in positions table,employee,E00231,E00231,IT,position_id POS-9999 not found,Every employee has a valid position,Assign the correct position.
+High,DQ-23,PTO approved after termination,PTO request,PTO-006298,E00168,IT,"starts 2025-02-25, terminated 2025-02-08",No PTO after termination,Cancel the request.
+High,DQ-30,Dependent over age 26 covered,dependent,DEP00179,E00238,IT,"child born 1998-01-21, age 27 on 2026-01-01",Children covered only to age 26,Remove coverage and notify the employee.
+High,DQ-30,Dependent over age 26 covered,dependent,DEP00224,E00300,Advisor Relations,"child born 1998-03-10, age 27 on 2026-01-01",Children covered only to age 26,Remove coverage and notify the employee.
+High,DQ-31,Ineligible worker enrolled,election,EL001199,E00337,Donor Services,Medical Completed for ineligible Seasonal,Only eligible workers enroll,Reverse the election.
+High,DQ-31,Ineligible worker enrolled,election,EL001200,E00322,Compliance,Medical Completed for ineligible Temp-agency,Only eligible workers enroll,Reverse the election.
+High,DQ-32,Defaulted into coverage after prior-year waiver,election,EL000751,E00042,Finance,"2025 Waived, 2026 Defaulted into MED-PPO-STD","Waivers carry forward, they do not default into coverage",Reverse the default.
+High,DQ-32,Defaulted into coverage after prior-year waiver,election,EL000939,E00135,Compliance,"2025 Waived, 2026 Defaulted into MED-PPO-STD","Waivers carry forward, they do not default into coverage",Reverse the default.
+High,DQ-33,HSA and general-purpose FSA together,election,EL001201,E00149,Compliance,HSA + FSA-GEN,Only a limited-purpose FSA may pair with an HSA,Change the FSA to limited-purpose.
+High,DQ-33,HSA and general-purpose FSA together,election,EL001202,E00293,Donor Services,HSA + FSA-GEN,Only a limited-purpose FSA may pair with an HSA,Change the FSA to limited-purpose.
+High,DQ-36,Terminated employee with active coverage,election,EL001203,E00084,Compliance,"terminated 2025-03-25, 2026 Medical Defaulted",No coverage for former employees,End the coverage.
+High,DQ-36,Terminated employee with active coverage,election,EL001204,E00065,Donor Services,"terminated 2025-09-07, 2026 Medical Defaulted",No coverage for former employees,End the coverage.
+Low,DQ-17,Time to fill does not match dates,requisition,REQ-2024-0018,,Contributions Processing,time_to_fill 45 vs dates 22,time_to_fill_days = filled_date - open_date,Recalculate time to fill.
+Low,DQ-24,Missing termination reason,employee,E00114,E00114,Grants Administration,term_reason blank,Every termination has a reason,Enter the reason code.
+Low,DQ-24,Missing termination reason,employee,E00209,E00209,Contributions Processing,term_reason blank,Every termination has a reason,Enter the reason code.
+Low,DQ-25,Department value not in master list,employee,E00005,E00005,Donor Services,department = 'Donor services',Department matches the master list,Standardize the value.
+Low,DQ-25,Department value not in master list,employee,E00112,E00112,Finance,department = 'Finance ',Department matches the master list,Standardize the value.
+Low,DQ-28,Employee master differs from latest job_history row,employee,E00077,E00077,Contributions Processing,employees POS-0057/26.0 vs job_history POS-0059/26.0,Employee master matches job history,Align the records.
+Low,DQ-28,Employee master differs from latest job_history row,employee,E00231,E00231,IT,employees POS-9999/27.15 vs job_history POS-0153/27.15,Employee master matches job history,Align the records.
+Low,DQ-28,Employee master differs from latest job_history row,employee,E00343,E00343,Donor Services,employees POS-0012/30.15 vs job_history POS-0012/26.0,Employee master matches job history,Align the records.
+Low,DQ-38,Completed election without enrollment date,election,EL000746,E00038,Finance,"Completed, no enrollment_date",Completed elections have a date,Enter the date.
+Medium,DQ-03,Terminated without termination date,employee,E00104,E00104,Grants Administration,"status Terminated, termination_date blank",Terminated employees have a termination_date,Enter the date from job_history or the exit paperwork.
+Medium,DQ-08,Seasonal or agency worker active past assignment end,employee,E00284,E00284,Grants Administration,"assignment ended 2025-01-21, still Active",Active seasonal workers are inside their assignment dates,Terminate or extend the assignment.
+Medium,DQ-08,Seasonal or agency worker active past assignment end,employee,E00291,E00291,Donor Services,"assignment ended 2025-04-21, still Active",Active seasonal workers are inside their assignment dates,Terminate or extend the assignment.
+Medium,DQ-09,Overlapping effective dates,job_history row,JH000593,E00098,Finance,"ends 2024-05-11, next row starts 2024-04-01",Effective-dated rows do not overlap,Correct the end date.
+Medium,DQ-09,Overlapping effective dates,job_history row,JH000785,E00133,Marketing & Communications,"ends 2024-04-23, next row starts 2024-04-01",Effective-dated rows do not overlap,Correct the end date.
+Medium,DQ-12,Department differs from position department,employee,E00032,E00032,Advisor Relations,employee Advisor Relations / position Donor Services,Employee and position share a department,Fix the employee or position record.
+Medium,DQ-13,Position filled by more than one active employee,position,POS-0012,,Donor Services,"POS-0012 has 2 active employees: E00130, E00343",One active person per budgeted FTE of 1.0,Move one employee or create a position.
+Medium,DQ-13,Position filled by more than one active employee,position,POS-0026,,Donor Services,"POS-0026 has 2 active employees: E00030, E00261",One active person per budgeted FTE of 1.0,Move one employee or create a position.
+Medium,DQ-13,Position filled by more than one active employee,position,POS-0057,,Contributions Processing,"POS-0057 has 2 active employees: E00077, E00082",One active person per budgeted FTE of 1.0,Move one employee or create a position.
+Medium,DQ-13,Position filled by more than one active employee,position,POS-0121,,Advisor Relations,"POS-0121 has 2 active employees: E00314, E00342",One active person per budgeted FTE of 1.0,Move one employee or create a position.
+Medium,DQ-13,Position filled by more than one active employee,position,POS-0151,,IT,"POS-0151 has 2 active employees: E00137, E00339",One active person per budgeted FTE of 1.0,Move one employee or create a position.
+Medium,DQ-14,Standard hours do not match employee type,employee,E00128,E00128,Finance,FT with 20 standard hours,"FT >= 30, PT 20-29.99",Correct hours or employee type.
+Medium,DQ-14,Standard hours do not match employee type,employee,E00296,E00296,Contributions Processing,PT with 40 standard hours,"FT >= 30, PT 20-29.99",Correct hours or employee type.
+Medium,DQ-15,Missing manager,employee,E00069,E00069,IT,manager_id blank,Everyone except the CEO has a manager,Assign a manager.
+Medium,DQ-16,Requisition filled before it opened,requisition,REQ-2025-0003,,Donor Services,filled 2025-01-08 < open 2025-01-25,open_date <= filled_date,Correct the dates.
+Medium,DQ-18,Duplicate weekly_hours row,weekly hours row,2024-06-10|Donor Services|Client Service,,Donor Services,row repeated,"One row per week, department and job family",Remove the duplicate.
+Medium,DQ-19,Missing week in weekly_hours,weekly hours row,2024-07-15|Finance|Accounting & Finance,,Finance,no row for this week,All 156 weeks present,Reload the missing week.
+Medium,DQ-20,Overtime outlier,weekly hours row,2025-05-12|Human Resources|Human Resources,,Human Resources,OT 716.8 vs regular 224.0,Overtime is a small share of regular hours,Check timekeeping for a keying error.
+Medium,DQ-21,PTO approved in blackout without override,PTO request,PTO-004210,E00242,Grants Administration,"2024-12-23 to 2024-12-24, rule BR-01, no override",Blackout PTO needs an override reason,Review the approval with the manager.
+Medium,DQ-21,PTO approved in blackout without override,PTO request,PTO-006245,E00312,Contributions Processing,"2025-12-22 to 2025-12-23, rule BR-01, no override",Blackout PTO needs an override reason,Review the approval with the manager.
+Medium,DQ-22,PTO end date before start date,PTO request,PTO-003348,E00245,Finance,2024-07-20 to 2024-07-18,start_date <= end_date,Correct the dates.
+Medium,DQ-27,Employee status differs from latest job_history row,employee,E00030,E00030,Donor Services,employees Active / job_history Terminated,Employee master matches job history,Align the records.
+Medium,DQ-27,Employee status differs from latest job_history row,employee,E00137,E00137,IT,employees Active / job_history Terminated,Employee master matches job history,Align the records.
+Medium,DQ-34,Duplicate dependent,dependent,DEP00256,E00039,Human Resources,Emily Graves 2021-01-23 duplicated,One row per dependent,Delete the duplicate.
+Medium,DQ-34,Duplicate dependent,dependent,DEP00257,E00093,Contributions Processing,Hector Hale 1988-02-25 duplicated,One row per dependent,Delete the duplicate.
+Medium,DQ-35,"Election after window closed, no approved QLE",election,EL000826,E00085,Compliance,"enrolled 2025-11-18, window closed 2025-11-14",Late elections need a qualifying life event,Reverse or document the exception.
+Medium,DQ-35,"Election after window closed, no approved QLE",election,EL000840,E00090,Advisor Relations,"enrolled 2025-11-20, window closed 2025-11-14",Late elections need a qualifying life event,Reverse or document the exception.
+Medium,DQ-35,"Election after window closed, no approved QLE",election,EL000965,E00146,Compliance,"enrolled 2025-11-19, window closed 2025-11-14",Late elections need a qualifying life event,Reverse or document the exception.
+Medium,DQ-37,Coverage tier does not match covered dependents,election,EL000870,E00101,Donor Services,"tier Employee Only, covered dependents imply Employee + Child(ren)",Tier follows covered dependents,Correct the tier or the dependent flags.
+Medium,DQ-37,Coverage tier does not match covered dependents,election,EL000962,E00145,Compliance,"tier Family, covered dependents imply Employee Only",Tier follows covered dependents,Correct the tier or the dependent flags.
+Medium,DQ-39,HSA contribution over IRS limit,election,EL000790,E00070,IT,6200 > 4400,Contribution within the limit,Lower the election.
+Medium,DQ-39,HSA contribution over IRS limit,election,EL000873,E00101,Donor Services,5000 > 4400,Contribution within the limit,Lower the election.
+Medium,DQ-40,QLE approved late or without documentation,qualifying life event,QLE0004,E00112,Finance,"64 days to report, documentation Missing",Approved QLEs are timely and documented,Re-review the approval.
+Medium,DQ-40,QLE approved late or without documentation,qualifying life event,QLE0008,E00231,IT,"65 days to report, documentation Missing",Approved QLEs are timely and documented,Re-review the approval.
