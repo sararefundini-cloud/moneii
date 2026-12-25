@@ -33,7 +33,7 @@ def session():
 
 
 HR, APPR = {'hr_staff', 'admin'}, {'approver', 'admin'}
-CAN = {'/api/requests/create': HR, '/api/requests/task': HR, '/api/requests/decide': APPR, '/api/findings/update': HR,
+CAN = {'/api/requests/create': HR, '/api/requests/task': HR | APPR, '/api/requests/decide': APPR, '/api/findings/update': HR,
        '/api/payroll/simulate': HR, '/api/benefits/create': HR, '/api/benefits/transition': APPR, '/api/hr/change': HR, '/api/exceptions/create': HR, '/api/exceptions/review': HR, '/api/performance/create': HR, '/api/performance/acknowledge': HR, '/api/performance/readiness': HR, '/api/jd/import': {'admin'}, '/api/jd/create': HR, '/api/jd/revise': HR, '/api/jd/approve': APPR, '/api/wages/import-oews': {'admin'}, '/api/wages/import-mwe': {'admin'}, '/api/wages/careeronestop': HR,
        '/api/mutations': HR}
 ALLOWED_HOSTS = {'127.0.0.1:8765', 'localhost:8765'}
@@ -278,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/requests/decide':
                     return self.respond(200,{'id':workflow.decide(db,data),'ok':True})
                 if path=='/api/requests/task':
-                    return self.respond(200,{'id':workflow.complete_task(db,data),'ok':True})
+                    return self.respond(200,{'id':workflow.complete_task(db,data,user['username'],user['role']),'ok':True})
                 if path=='/api/findings/update':
                     fid=int(data.get('id',0)); status=data.get('status'); note=data.get('note','')
                     if status not in ('Open','Investigating','Resolved','Dismissed') or not isinstance(note,str) or len(note)>1000:

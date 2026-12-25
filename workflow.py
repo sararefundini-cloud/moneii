@@ -11,6 +11,10 @@ STATES = ('Alabama,Alaska,Arizona,Arkansas,California,Colorado,Connecticut,Delaw
 KINDS = [('relocation', r'\b(moved|moves|relocated|relocating|relocation|moving)\b'),
          ('termination', r'\b(terminated|terminate|resigned|resigns|resign|quit|last day|laid off|fired)\b'),
          ('leave', r'\b(medical leave|maternity|paternity|fmla|parental leave|leave of absence|on leave)\b')]
+LEAVE_REVIEW = 'LEGAL REVIEW BEFORE APPROVING: FMLA / paternity / parental leave is on record or mentioned. Check eligibility, leave policy, pay at stake, timing and reason with HR compliance or counsel'
+SIGNOFF = 'SIGN-OFF'
+SIGNOFFS = [SIGNOFF + ' (leave team): confirm any leave requested or approved, eligibility and dates',
+            SIGNOFF + ' (pay team): confirm pay and benefits at stake, and final pay']
 TASKS = {
  'relocation': ['Confirm new work address with the employee', 'Payroll: review state income-tax withholding for the new state',
                 'Benefits: check plan availability in the new state', 'Update work-location record (applied on approval)'],
@@ -73,7 +77,12 @@ def create(db, data):
     cur = db.execute('INSERT INTO requests(text,requester,kind,employee_id,params,problems,status,created_at) VALUES(?,?,?,?,?,?,?,?)',
                      (text, who, kind, emp['id'] if emp else None, json.dumps(params), json.dumps(problems), status, now()))
     if not problems:
-        db.executemany('INSERT INTO request_tasks(request_id,title) VALUES(?,?)', [(cur.lastrowid, t) for t in TASKS[kind]])
+        tasks = list(TASKS[kind])
+        if kind == 'termination':
+            on_record = db.execute("SELECT 1 FROM requests WHERE kind='leave' AND employee_id=? AND status!='Rejected'", (emp['id'],)).fetchone()
+            if on_record or re.search(dict(KINDS)['leave'], text.lower()): tasks.insert(0, LEAVE_REVIEW)
+            tasks = SIGNOFFS + tasks
+        db.executemany('INSERT INTO request_tasks(request_id,title) VALUES(?,?)', [(cur.lastrowid, t) for t in tasks])
     _audit(db, 'request_created', str(cur.lastrowid), f'{kind or "unrecognized"} by {who}: {status}')
     return {'id': cur.lastrowid, 'status': status}
 
@@ -97,6 +106,8 @@ def decide(db, data):
             db.execute('INSERT INTO work_location(employee_id,state,effective_date) VALUES(?,?,?)',
                        (r['employee_id'], p['state'], p.get('date') or date.today().isoformat()))
         elif r['kind'] == 'termination':
+            if db.execute("SELECT 1 FROM request_tasks WHERE request_id=? AND title LIKE 'SIGN-OFF%' AND status!='Done'", (rid,)).fetchone():
+                raise ValueError('Blocked: the leave team and pay team must both sign off first')
             if db.execute('SELECT termination_date FROM employees WHERE id=?', (r['employee_id'],)).fetchone()[0]:
                 raise ValueError('Employee already has a termination date')
             db.execute('UPDATE employees SET termination_date=? WHERE id=?', (p['date'], r['employee_id']))
@@ -106,10 +117,19 @@ def decide(db, data):
     _audit(db, 'request_' + status.lower(), str(rid), f"{r['kind']} for {r['employee_id']} {status.lower()} by {who}")
     return rid
 
-def complete_task(db, data):
+def complete_task(db, data, actor=None, role=None):
     tid = _rid(data)
-    t = db.execute('SELECT t.status,r.status AS rs,t.request_id FROM request_tasks t JOIN requests r ON r.id=t.request_id WHERE t.id=?', (tid,)).fetchone()
+    t = db.execute('SELECT t.title,r.requester,t.status,r.status AS rs,t.request_id FROM request_tasks t JOIN requests r ON r.id=t.request_id WHERE t.id=?', (tid,)).fetchone()
     if t is None: raise ValueError('Task not found')
+    if t['title'].startswith(SIGNOFF):
+        if t['rs'] != 'Pending approval' or t['status'] != 'Pending': raise ValueError('Sign-off is not open')
+        if not actor or actor.lower() == t['requester'].lower(): raise ValueError('The requester cannot sign off')
+        if db.execute("SELECT 1 FROM request_tasks WHERE request_id=? AND title LIKE ?", (t['request_id'], '%signed by ' + actor)).fetchone():
+            raise ValueError('Leave and pay sign-offs need two different people')
+        db.execute("UPDATE request_tasks SET status='Done', title=? WHERE id=?", (t['title'] + ' | signed by ' + actor, tid))
+        _audit(db, 'signoff', str(tid), f"Request {t['request_id']} signed by {actor}")
+        return tid
+    if role == 'approver': raise ValueError('Approvers can only record sign-offs')
     if t['rs'] != 'Approved': raise ValueError('Tasks can be completed only after the request is approved')
     if t['status'] != 'Pending': raise ValueError('Task is not pending')
     db.execute("UPDATE request_tasks SET status='Done' WHERE id=?", (tid,))
