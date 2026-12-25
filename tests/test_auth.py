@@ -1,4 +1,4 @@
-import ipaddress, sqlite3, sys, tempfile, threading, unittest
+import csv, io, ipaddress, sqlite3, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -138,6 +138,56 @@ class AuthTests(unittest.TestCase):
         finally:
             with app.session() as db:
                 db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
+    def test_audit_export_is_strictly_scoped_to_session_tenant(self):
+        with app.session() as db:
+            db.execute("UPDATE users SET tenant_id = 'tenant-a' WHERE username = 'pat'")
+            db.execute("UPDATE users SET tenant_id = 'tenant-b' WHERE username = 'sam'")
+            for tenant_id, operation_id, event_id, detail in (
+                ('tenant-a', 'op_export_tenant_a', 'evt_export_tenant_a', 'Tenant A only event'),
+                ('tenant-b', 'op_export_tenant_b', 'evt_export_tenant_b', 'Tenant B secret event'),
+            ):
+                db.execute(
+                    '''
+                    INSERT INTO applied_operations
+                        (operation_id, tenant_id, applied_at, op, actor_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    ''',
+                    (operation_id, tenant_id, '2026-12-25T00:00:00+00:00', 'test_export', 'tester'),
+                )
+                db.execute(
+                    '''
+                    INSERT INTO audit_events
+                        (event_id, operation_id, tenant_id, op, actor_id,
+                         entity_type, entity_id, effective_date, recorded_at,
+                         schema_version, detail)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''',
+                    (
+                        event_id, operation_id, tenant_id, 'test_export', 'tester',
+                        'test', event_id, '2026-12-25', '2026-12-25T00:00:00+00:00',
+                        '1', detail,
+                    ),
+                )
+        try:
+            pat = self.as_('pat')
+            status, headers, body = call(
+                'GET', '/api/audit/export', None, pat, include_headers=True,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'], 'text/csv; charset=utf-8')
+            self.assertIn('attachment', headers['Content-Disposition'])
+
+            csv_text = body.decode('utf-8')
+            rows = list(csv.DictReader(io.StringIO(csv_text)))
+            self.assertTrue(rows)
+            self.assertTrue(all(row['tenant_id'] == 'tenant-a' for row in rows))
+            self.assertTrue(any(row['detail'] == 'Tenant A only event' for row in rows))
+            self.assertFalse(any(row['detail'] == 'Tenant B secret event' for row in rows))
+            self.assertNotIn('Tenant B secret event', csv_text)
+        finally:
+            with app.session() as db:
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'sam'")
     def test_requester_cannot_approve_own_but_another_user_can(self):
         admin, sam = self.as_('admin'), self.as_('sam')
         rid = call('POST', '/api/requests/create', self.REQ, admin)[2]['id']

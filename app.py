@@ -1,5 +1,5 @@
 """Local-only demonstration server. Not production-safe or an actual payroll service."""
-import csv, ipaddress, json, sqlite3, os, logging
+import csv, io, ipaddress, json, sqlite3, os, logging
 from contextlib import contextmanager
 import benefits, workflow, auth, hr_core, job_descriptions, performance, compensation_sources
 import command_queue, audit_log, reconciliation
@@ -165,15 +165,18 @@ class Handler(BaseHTTPRequestHandler):
         self._pending = None; self._post(); self._flush()
 
     def _send(self, status, obj, headers=None):
-        raw=json.dumps(obj).encode()
+        raw=obj if isinstance(obj, bytes) else json.dumps(obj).encode()
         self.send_response(status)
-        self.send_header('Content-Type','application/json; charset=utf-8')
+        headers = headers or {}
+        self.send_header('Content-Type', headers.get('Content-Type', 'application/json; charset=utf-8'))
         self.send_header('Content-Length',str(len(raw)))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         if self.is_https_request():
             self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
-        for k,v in (headers or {}).items(): self.send_header(k,v)
+        for k,v in headers.items():
+            if k != 'Content-Type':
+                self.send_header(k,v)
         self.end_headers(); self.wfile.write(raw)
 
     def check_origin(self):
@@ -242,6 +245,35 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 200')])
                 if path=='/api/mutations/audit':
                     return self.respond(200, audit_log.list_events(db, tenant_id=user['tenant_id'], limit=200))
+                if path=='/api/audit/export':
+                    columns = (
+                        'event_id', 'operation_id', 'tenant_id', 'op', 'actor_id',
+                        'entity_type', 'entity_id', 'effective_date', 'recorded_at',
+                        'schema_version', 'before_json', 'after_json', 'detail',
+                    )
+                    rows = db.execute(
+                        '''
+                        SELECT event_id, operation_id, tenant_id, op, actor_id,
+                               entity_type, entity_id, effective_date, recorded_at,
+                               schema_version, before_json, after_json, detail
+                        FROM audit_events
+                        WHERE tenant_id = ?
+                        ORDER BY recorded_at ASC, event_id ASC
+                        ''',
+                        (user['tenant_id'],),
+                    ).fetchall()
+                    output = io.StringIO(newline='')
+                    writer = csv.DictWriter(output, fieldnames=columns, lineterminator='\n')
+                    writer.writeheader()
+                    writer.writerows(dict(row) for row in rows)
+                    return self.respond(
+                        200,
+                        output.getvalue().encode('utf-8'),
+                        {
+                            'Content-Type': 'text/csv; charset=utf-8',
+                            'Content-Disposition': 'attachment; filename="audit-events.csv"',
+                        },
+                    )
                 if path=='/api/mutations/pending':
                     return self.respond(200, command_queue.list_pending(db, user['tenant_id']))
                 if path=='/api/mutations/reconcile':
