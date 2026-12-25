@@ -22,7 +22,7 @@ As `pat`, create the life event "Jordan Sample moved to Ohio effective 2026-04-0
 
 ## Known limitations
 - Demo sign-in and roles only: no HTTPS, MFA or password reset.
-- Single company, with no tenant isolation. The audit log is editable SQLite.
+- Tenant isolation is partial: canonical mutations and audit records are tenant-scoped, but legacy workflows and records remain shared. The audit log is editable SQLite.
 - Payroll is illustrative: no tax engine, deductions or direct deposit.
 - Benefits approvals do not verify evidence or determine legal eligibility.
 - The 69 audit findings are imported from a fictional Lindenmoor Tableau dataset, not detected by this app.
@@ -33,7 +33,7 @@ See `AGILE_PLAN.md` for the backlog and `SECURITY_AND_YASH_TEST_REPORT.md` for t
 Fixed: non-numeric hours and non-text employee IDs crashed the request handler with no response; a negative `Content-Length` hung the server; any website could write to the local server (added Host/Origin checks and a JSON Content-Type requirement); connections were never closed; closed benefit cases could be silently reopened via Appealed → Open; multi-week hourly periods and non-14-day salary periods produced unflagged, misleading gross pay (now flagged "Review required"). Benefit review audit events now record the new status. 14 regression tests added in `tests/test_regressions.py`.
 
 ## Life Events (Version 3)
-The **Life Events** tab takes a plain-language request ("Jordan Sample moved to Ohio effective 2026-04-01"), identifies the event with simple rules (not AI), proposes follow-up tasks, and changes nothing until a *different* named person approves. Approval applies an effective-dated work-location change or a termination date and writes an audit event. Unrecognized or incomplete requests are marked "Needs clarification" and create no tasks. Names are unverified demo labels; it makes no tax, benefits or legal determinations.
+The **Life Events** tab takes a plain-language request ("Jordan Sample moved to Ohio effective 2026-04-01"), identifies the event with simple rules (not AI), proposes follow-up tasks, and changes nothing until a *different* named person approves. Approval applies an effective-dated work-location change or a termination date and writes an audit event. The **Activity** tab lists approved moves; **Export Audit CSV** downloads audit events for the authenticated tenant. Unrecognized or incomplete requests are marked "Needs clarification" and create no tasks. Names are unverified demo labels; it makes no tax, benefits or legal determinations.
 
 ## Authentication and roles (Version 4)
 All `/api/*` routes now require sign-in. Three demo accounts are created on **first run** with random passwords **printed once in the terminal** (stored only as PBKDF2 hashes); to reset, stop the server and delete `data/demo.sqlite3`. Roles: `hr_staff` creates requests, findings reviews and payroll simulations; `approver` decides requests and benefit cases; `admin` can do both but still cannot approve its own request. Requester/approver/reviewer identity now comes from the server-side session, never from form fields. Sessions are HttpOnly, SameSite=Strict cookies (tokens stored hashed, 8h expiry); five failed logins lock a username for five minutes.
@@ -46,7 +46,7 @@ All `/api/*` routes now require sign-in. Three demo accounts are created on **fi
 - Four additional unit tests were added; 47 tests pass in the supplied local test suite.
 
 ### Still blocked for production
-The five security release blockers from the v4 report are **not all resolved**. In particular, there is no TLS/Secure cookie or MFA, no multi-tenant isolation, no externally protected/tamper-proof audit store, and no comprehensive row-level access model. This remains a single-company fictional-data demo. The new features are foundation slices, not complete enterprise HRIS implementations.
+The five security release blockers from the v4 report are **not all resolved**. In particular, there is no TLS/Secure cookie or MFA, tenant isolation is partial, there is no externally protected/tamper-proof audit store, and there is no comprehensive row-level access model. This remains a fictional-data demo. The new features are foundation slices, not complete enterprise HRIS implementations.
 
 ## Version 7: free occupational and compensation reference sources
 The **Job Library & Wages** tab now supports four source pathways. **No public wage records are preloaded**; the tests use synthetic rows only.
