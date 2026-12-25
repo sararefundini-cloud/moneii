@@ -1,7 +1,7 @@
 import sqlite3, sys, tempfile, threading, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import app, auth
+import app, auth, workflow
 from http.server import ThreadingHTTPServer
 from authhelper import call, login
 
@@ -46,6 +46,23 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(call('POST', '/api/requests/decide', {'id': rid, 'decision': 'approve'}, sam)[0], 200)
         done = [r for r in call('GET', '/api/requests', None, sam)[2]['requests'] if r['id'] == rid][0]
         self.assertEqual(done['decided_by'], 'sam')
+        db = sqlite3.connect(app.DB)
+        db.row_factory = sqlite3.Row
+        state = {e["name"]: e["work_state"] for e in workflow.employees(db)}
+        self.assertEqual(state["Jordan Sample"], "Ohio")
+        self.assertTrue(db.execute("SELECT 1 FROM events WHERE action='request_approved'").fetchone())
+        db.close()
+    def test_history_exception_and_performance_pages_load(self):
+        admin = self.as_('admin')
+        for p in ('/api/hr/history', '/api/exceptions', '/api/exceptions/events', '/api/performance/records'):
+            self.assertEqual(call('GET', p, None, admin)[0], 200)
+    def test_save_buttons_reach_the_server(self):
+        admin = self.as_('admin')
+        body = {'kind': 'Payroll', 'source_ref': 'T-1', 'description': 'Test'}
+        self.assertEqual(call('POST', '/api/exceptions/create', body, admin)[0], 200)
+        job = {'job_title': 'Analyst', 'department': 'HR', 'summary': 's', 'duties': 'd', 'qualifications': 'q'}
+        self.assertEqual(call('POST', '/api/jd/create', job, admin)[0], 200)
+
     def test_logout_invalidates_session(self):
         c = self.as_('pat'); self.assertEqual(call('GET', '/api/me', None, c)[0], 200)
         call('POST', '/api/logout', {}, c); self.assertEqual(call('GET', '/api/me', None, c)[0], 401)

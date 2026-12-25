@@ -13,7 +13,7 @@ document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',as
 ['query','severity','filterstatus'].forEach(id=>$(id).addEventListener(id==='query'?'input':'change',render));
 $('save').addEventListener('click',async()=>{if(!selected)return;try{await api('/api/findings/update',{id:selected.id,status:$('newstatus').value,note:$('note').value});$('review').hidden=true;await loadFindings()}catch(e){showError(e)}});
 $('payform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/payroll/simulate',{employee_id:$('employee').value,period_start:$('start').value,period_end:$('end').value,hours:$('hours').value,deductions:$('deductions').value});$('payresult').replaceChildren(text('p',`Gross $${x.gross} · Flat deductions $${x.deductions} · Illustrative remainder $${x.net} · ${x.status}`));x.flags.forEach(flag=>$('payresult').append(text('p',flag,'notice')));await refreshRuns()}catch(err){$('payresult').textContent=err.message}});
-async function boot(){await Promise.all([loadFindings(),loadPayroll()])}
+async function boot(){await Promise.all(me.role==='approver'?[loadFindings()]:[loadFindings(),loadPayroll()])}
 
 async function loadBenefits(){const cases=await api('/api/benefits/cases'), events=await api('/api/benefits/events');$('bcases').replaceChildren();cases.forEach(c=>{$('bcases').append(text('p',`#${c.id} | ${c.employee_ref} | ${c.reason} | ${c.plan_name} | ${c.status} | ${c.requested_action}`))});$('bevents').replaceChildren();events.forEach(e=>{$('bevents').append(text('p',`Case #${e.case_id} | ${e.at} | ${e.previous_status||'New'} → ${e.status} | ${e.reviewer} | ${e.rationale} | Authority: ${e.authority||'Not supplied'} | Evidence: ${e.evidence_reference||'Not supplied'}`))})}
 $('benefitform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/benefits/create',{employee_ref:$('bemployee').value,reason:$('breason').value,plan_name:$('bplan').value,requested_action:$('baction').value,explanation:$('bexplanation').value});$('bmessage').textContent=`Case #${x.id} created`;await loadBenefits()}catch(err){$('bmessage').textContent=err.message}});
@@ -21,12 +21,12 @@ $('bdecision').addEventListener('submit',async e=>{e.preventDefault();try{await 
 document.querySelector('[data-tab="benefits"]').addEventListener('click',()=>loadBenefits().catch(showError));
 
 async function act(path,body){try{await api(path,body);await loadRequests()}catch(e){showError(e)}}
-async function loadRequests(){const d=await api('/api/requests'),emps=await api('/api/employees');$('rsummary').replaceChildren();
+async function loadRequests(){const d=await api('/api/requests'),emps=me.role==='approver'?[]:await api('/api/employees');$('rsummary').replaceChildren();
 [['Employees',d.summary.employees],['Awaiting approval',d.summary.pending],['Need clarification',d.summary.clarify],['Open tasks',d.summary.tasks]].forEach(([l,n])=>{const m=document.createElement('div');m.className='metric';m.append(text('b',n),text('span',l));$('rsummary').append(m)});
 $('rlist').replaceChildren();if(!d.requests.length)$('rlist').append(text('p','No requests yet.'));
 d.requests.forEach(r=>{const box=document.createElement('div');box.className='panel';box.append(text('h3',`#${r.id} · ${r.kind||'unrecognized'} · ${r.status}`),text('p',`"${r.text}" — requested by ${r.requester}`));
 r.problems.forEach(p=>box.append(text('p',p,'notice')));
-r.tasks.forEach(t=>{const row=document.createElement('p');row.append(text('span',`${t.status==='Done'?'✓':t.status==='Cancelled'?'✗':'○'} ${t.title} `));if(t.status==='Pending'&&r.status==='Approved'){const b=text('button','Mark done');b.type='button';b.addEventListener('click',()=>act('/api/requests/task',{id:t.id}));row.append(b)}box.append(row)});
+r.tasks.forEach(t=>{const row=document.createElement('p');row.append(text('span',`${t.status==='Done'?'✓':t.status==='Cancelled'?'✗':'○'} ${t.title} `));if(t.status==='Pending'&&r.status==='Approved'&&me.role!=='approver'){const b=text('button','Mark done');b.type='button';b.addEventListener('click',()=>act('/api/requests/task',{id:t.id}));row.append(b)}box.append(row)});
 if(r.status==='Pending approval'&&['approver','admin'].includes(me.role)){['Approve','Reject'].forEach(a=>{const b=text('button',a);b.type='button';b.addEventListener('click',()=>act('/api/requests/decide',{id:r.id,decision:a.toLowerCase(),approver:''}));box.append(b)})}
 else if(r.decided_by)box.append(text('p',`Decided by ${r.decided_by} at ${r.decided_at}`));$('rlist').append(box)});
 $('rpeople').replaceChildren();emps.forEach(e=>$('rpeople').append(text('p',`${e.id} · ${e.name} · works in ${e.work_state||'unknown'} · ${e.termination_date?'terminated '+e.termination_date:'active'}`)))}
@@ -34,7 +34,7 @@ $('reqform').addEventListener('submit',async e=>{e.preventDefault();try{const x=
 document.querySelector('[data-tab="requests"]').addEventListener('click',()=>loadRequests().catch(showError));
 
 let me=null;
-function enter(u){me=u;$('login').hidden=true;$('app').hidden=false;$('who').replaceChildren(text('span',`Signed in as ${u.display} (${u.role}) `));const b=text('button','Sign out');b.type='button';b.addEventListener('click',async()=>{try{await api('/api/logout',{})}catch(e){}location.reload()});$('who').append(b);if(u.role==='approver'){const market=document.querySelector('[data-tab="market"]');if(market)market.hidden=true}['rwho','breviewer'].forEach(id=>{$(id).value=u.username;$(id).readOnly=true});boot().catch(showError)}
+function enter(u){me=u;$('login').hidden=true;$('app').hidden=false;$('who').replaceChildren(text('span',`Signed in as ${u.display} (${u.role}) `));const b=text('button','Sign out');b.type='button';b.addEventListener('click',async()=>{try{await api('/api/logout',{})}catch(e){}location.reload()});$('who').append(b);if(u.role==='approver'){const market=document.querySelector('[data-tab="market"]');if(market)market.hidden=true;['payroll','master','history'].forEach(t=>document.querySelector('[data-tab="'+t+'"]').hidden=true)}['rwho','breviewer'].forEach(id=>{$(id).value=u.username;$(id).readOnly=true});boot().catch(showError)}
 $('loginform').addEventListener('submit',async e=>{e.preventDefault();try{const u=await api('/api/login',{username:$('lu').value,password:$('lp').value});$('lp').value='';enter(u)}catch(err){$('lmsg').textContent=err.message}});
 api('/api/me').then(enter).catch(()=>{});
 
