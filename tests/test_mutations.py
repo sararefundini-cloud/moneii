@@ -299,6 +299,144 @@ class MutationLayerTests(unittest.TestCase):
             [],
         )
 
+    def test_pay_change_applies_effective_dated_old_and_new_amounts(self):
+        hire = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_pay_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {
+                "person_id": "person_pay_change",
+                "legal_name": "Pay Change Person",
+                "rate": "25.00",
+                "pay_type": "hourly",
+            },
+        }, role="admin")
+        self.assertEqual(hire["status"], "applied")
+
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_pay_change",
+            "op": "update_compensation",
+            "actor_id": "admin",
+            "effective_from": "2026-04-01",
+            "payload": {
+                "person_id": "person_pay_change",
+                "pay_type": "hourly",
+                "old_rate": "25.00",
+                "rate": "30.00",
+                "reason_code": "merit_increase",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        rows = self.db.execute(
+            """
+            SELECT rate, effective_from, effective_to
+            FROM compensations
+            WHERE tenant_id = ? AND person_id = ?
+            ORDER BY effective_from
+            """,
+            ("tenant-a", "person_pay_change"),
+        ).fetchall()
+        self.assertEqual(
+            [(row["rate"], row["effective_from"], row["effective_to"]) for row in rows],
+            [("25.00", "2026-01-01", "2026-04-01"), ("30.00", "2026-04-01", None)],
+        )
+
+    def test_pay_change_audit_records_tenant_reason_and_amounts(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_pay_audit_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {
+                "person_id": "person_pay_audit",
+                "legal_name": "Pay Audit Person",
+                "rate": "78000.00",
+                "pay_type": "salary",
+            },
+        }, role="admin")
+
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_pay_audit",
+            "op": "update_compensation",
+            "actor_id": "admin",
+            "effective_from": "2026-05-15",
+            "payload": {
+                "person_id": "person_pay_audit",
+                "pay_type": "salary",
+                "old_rate": "78000",
+                "rate": "84000",
+                "reason_code": "promotion",
+            },
+        }, role="admin")
+        self.assertEqual(result["status"], "applied")
+
+        event = self.db.execute(
+            """
+            SELECT tenant_id, effective_date, after_json
+            FROM audit_events WHERE operation_id = ?
+            """,
+            ("op_pay_audit",),
+        ).fetchone()
+        self.assertEqual(event["tenant_id"], "tenant-a")
+        self.assertEqual(event["effective_date"], "2026-05-15")
+        after = json.loads(event["after_json"])
+        self.assertEqual(
+            (after["old_rate"], after["new_rate"], after["reason_code"]),
+            ("78000.00", "84000.00", "promotion"),
+        )
+
+    def test_pay_change_cannot_cross_tenant_boundary(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_cross_tenant_pay_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {
+                "person_id": "person_tenant_pay",
+                "legal_name": "Tenant A Pay Person",
+                "rate": "25.00",
+                "pay_type": "hourly",
+            },
+        }, role="admin")
+
+        result = self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_cross_tenant_pay",
+            "op": "update_compensation",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_tenant_pay",
+                "pay_type": "hourly",
+                "old_rate": "25.00",
+                "rate": "35.00",
+                "reason_code": "merit_increase",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(
+            self.db.execute(
+                """
+                SELECT rate FROM compensations
+                WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+                """,
+                ("tenant-a", "person_tenant_pay"),
+            ).fetchone()["rate"],
+            "25.00",
+        )
+        self.assertEqual(
+            audit_log.get_by_operation(self.db, "tenant-b", "op_cross_tenant_pay"),
+            [],
+        )
+
     def test_canonical_mutations_are_tenant_scoped(self):
         hired = self._submit({
             "tenant_id": "tenant-a",
@@ -358,6 +496,7 @@ class MutationLayerTests(unittest.TestCase):
                 "person_id": person_id,
                 "rate": "30.00",
                 "pay_type": "hourly",
+                "reason_code": "merit_increase",
             },
         }
 
@@ -402,7 +541,12 @@ class MutationLayerTests(unittest.TestCase):
             "op": "update_compensation",
             "actor_id": "admin",
             "effective_from": "2026-07-01",
-            "payload": {"person_id": person_id, "rate": "28.00", "pay_type": "hourly"},
+            "payload": {
+                "person_id": person_id,
+                "rate": "28.00",
+                "pay_type": "hourly",
+                "reason_code": "merit_increase",
+            },
         }, role="admin")
 
         # As of March → old rate

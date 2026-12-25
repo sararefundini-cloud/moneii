@@ -397,6 +397,47 @@ class AuthTests(unittest.TestCase):
                 (employment['status'], employment['termination_reason_code']),
                 ('terminated', 'voluntary_resignation'),
             )
+    def test_approved_pay_change_uses_canonical_mutation_and_audit(self):
+        pat, sam = self.as_('pat'), self.as_('sam')
+        status, _, created = call(
+            'POST',
+            '/api/requests/create',
+            {
+                'text': 'Taylor Test pay changed from $21.50 to $24.00 effective 2026-04-15',
+                'reason_code': 'merit_increase',
+            },
+            pat,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(
+            call(
+                'POST',
+                '/api/requests/decide',
+                {'id': created['id'], 'decision': 'approve'},
+                sam,
+            )[0],
+            200,
+        )
+
+        with app.session() as db:
+            event = db.execute(
+                """
+                SELECT tenant_id, effective_date, after_json
+                FROM audit_events
+                WHERE tenant_id = 'demo-co' AND op = 'update_compensation'
+                  AND effective_date = '2026-04-15'
+                """
+            ).fetchone()
+            self.assertIsNotNone(event)
+            after = json.loads(event['after_json'])
+            self.assertEqual(
+                (after['old_rate'], after['new_rate'], after['reason_code']),
+                ('21.50', '24.00', 'merit_increase'),
+            )
+            employee = db.execute(
+                "SELECT rate FROM employees WHERE id = 'DEMO-003'"
+            ).fetchone()
+            self.assertEqual(employee['rate'], '24.00')
     def test_history_exception_and_performance_pages_load(self):
         admin = self.as_('admin')
         for p in ('/api/hr/history', '/api/exceptions', '/api/exceptions/events', '/api/performance/records'):

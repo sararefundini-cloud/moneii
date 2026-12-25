@@ -102,6 +102,8 @@ Every change is a `MutationCommand`:
 Supported ops (v1): `hire_employee`, `terminate_employee`, `update_compensation`, `update_work_location`.  
 Others are defined in the enum and return “not yet implemented”.
 
+Compensation updates require an effective date and reason code. Audit details include the old and new pay rates; a caller must supply `old_rate` if there is no current compensation version to compare.
+
 ### Idempotency
 
 1. Optimistic check: `applied_operations` lookup

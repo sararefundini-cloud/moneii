@@ -2,6 +2,7 @@
 Rule-based (no AI). Proposes follow-ups; makes no tax, benefits or legal determinations."""
 import json, re
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 STATES = ('Alabama,Alaska,Arizona,Arkansas,California,Colorado,Connecticut,Delaware,Florida,Georgia,Hawaii,Idaho,Illinois,'
  'Indiana,Iowa,Kansas,Kentucky,Louisiana,Maine,Maryland,Massachusetts,Michigan,Minnesota,Mississippi,Missouri,Montana,'
@@ -10,6 +11,7 @@ STATES = ('Alabama,Alaska,Arizona,Arkansas,California,Colorado,Connecticut,Delaw
  'Wisconsin,Wyoming').split(',')
 KINDS = [('relocation', r'\b(moved|moves|relocated|relocating|relocation|moving)\b'),
          ('termination', r'\b(terminated|terminate|resigned|resigns|resign|quit|last day|laid off|fired)\b'),
+         ('pay_change', r'\b(?:pay|salary|wage|compensation)\s+(?:changed?|increased?|decreased?|adjusted?|raise|increase|decrease)\b|\b(?:pay|salary)\s+raise\b|\bpay\s+cut\b'),
          ('leave', r'\b(medical leave|maternity|paternity|fmla|parental leave|leave of absence|on leave)\b')]
 LEAVE_REVIEW = 'LEGAL REVIEW BEFORE APPROVING: FMLA / paternity / parental leave is on record or mentioned. Check eligibility, leave policy, pay at stake, timing and reason with HR compliance or counsel'
 SIGNOFF = 'SIGN-OFF'
@@ -20,8 +22,20 @@ TASKS = {
                 'Benefits: check plan availability in the new state', 'Update work-location record (applied on approval)'],
  'termination': ['Payroll: review final pay, PTO payout and state final-pay timing', 'Benefits: review end date and continuation notices',
                  'IT: schedule system access removal', 'Set termination date (applied on approval)'],
+ 'pay_change': ['Review updated pay amount (applied on approval)'],
  'leave': ['Check leave eligibility and notice requirements with HR', 'Payroll: review pay and benefit-deduction impact', 'Notify manager and arrange coverage']}
 STATE_SQL = "(SELECT state FROM work_location w WHERE w.employee_id=e.id ORDER BY effective_date DESC,id DESC LIMIT 1)"
+PAY_AMOUNT = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?'
+
+def _pay_amount(value):
+    try:
+        amount = Decimal(str(value).replace(',', '').replace('$', '').strip())
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Invalid pay amount')
+    if not amount.is_finite() or amount < 0 or amount > Decimal('1000000000'):
+        raise ValueError('Pay amount out of range')
+    try: return format(amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP), '.2f')
+    except InvalidOperation: raise ValueError('Invalid pay amount')
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def _audit(db, action, entity, detail):
@@ -64,6 +78,28 @@ def analyze(text, emps):
     if kind == 'termination':
         if 'date' not in params: problems.append('Termination needs an effective date (YYYY-MM-DD).')
         if emp and emp['termination_date']: problems.append(f"{emp['name']} already has a termination date.")
+    if kind == 'pay_change':
+        if 'date' not in params: problems.append('Pay change needs an effective date (YYYY-MM-DD).')
+        if emp and emp['termination_date']: problems.append(f"{emp['name']} is already terminated.")
+        amounts = re.search(
+            rf'\bfrom\s+\$?({PAY_AMOUNT})\s+to\s+\$?({PAY_AMOUNT})\b',
+            text,
+            re.IGNORECASE,
+        )
+        if not amounts:
+            problems.append('Pay change needs old and new amounts, written as "from OLD to NEW".')
+        else:
+            try:
+                old_rate, new_rate = _pay_amount(amounts.group(1)), _pay_amount(amounts.group(2))
+                params.update(old_rate=old_rate, new_rate=new_rate)
+                if emp and old_rate != _pay_amount(emp['rate']):
+                    problems.append('The old pay amount does not match the employee current rate.')
+                if old_rate == new_rate:
+                    problems.append('The new pay amount must differ from the old amount.')
+                if emp:
+                    params['pay_type'] = emp['pay_type']
+            except ValueError:
+                problems.append('Pay amounts must be valid amounts up to 1,000,000,000.')
     return kind, emp, params, problems
 
 def create(db, data):
@@ -71,14 +107,14 @@ def create(db, data):
     if not isinstance(text, str) or not text.strip() or len(text) > 500: raise ValueError('Request text required (max 500 characters)')
     if not isinstance(who, str) or not who.strip() or len(who) > 100: raise ValueError('Requester name required')
     text, who = text.strip(), who.strip()
-    emps = [dict(x) for x in db.execute(f'SELECT e.id,e.name,e.termination_date,{STATE_SQL} AS state FROM employees e')]
+    emps = [dict(x) for x in db.execute(f'SELECT e.id,e.name,e.pay_type,e.rate,e.termination_date,{STATE_SQL} AS state FROM employees e')]
     kind, emp, params, problems = analyze(text, emps)
-    if kind == 'termination':
+    if kind in ('termination', 'pay_change'):
         reason_code = data.get('reason_code')
         if not isinstance(reason_code, str) or not re.fullmatch(
             r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', reason_code
         ):
-            problems.append('Termination needs a valid reason code (1-64 letters, digits, "_" or "-").')
+            problems.append('This change needs a valid reason code (1-64 letters, digits, "_" or "-").')
         else:
             params['reason_code'] = reason_code
     status = 'Needs clarification' if problems else 'Pending approval'
@@ -119,6 +155,19 @@ def decide(db, data):
             if db.execute('SELECT termination_date FROM employees WHERE id=?', (r['employee_id'],)).fetchone()[0]:
                 raise ValueError('Employee already has a termination date')
             db.execute('UPDATE employees SET termination_date=? WHERE id=?', (p['date'], r['employee_id']))
+        elif r['kind'] == 'pay_change':
+            current = db.execute(
+                'SELECT rate,termination_date FROM employees WHERE id=?',
+                (r['employee_id'],),
+            ).fetchone()
+            if current['termination_date']:
+                raise ValueError('Employee is already terminated')
+            if _pay_amount(current['rate']) != p['old_rate']:
+                raise ValueError('The employee pay changed after this request was created')
+            db.execute(
+                'UPDATE employees SET rate=? WHERE id=?',
+                (p['new_rate'], r['employee_id']),
+            )
     status = 'Approved' if decision == 'approve' else 'Rejected'
     db.execute('UPDATE requests SET status=?,decided_by=?,decided_at=? WHERE id=?', (status, who, now(), rid))
     if status == 'Rejected': db.execute("UPDATE request_tasks SET status='Cancelled' WHERE request_id=? AND status='Pending'", (rid,))

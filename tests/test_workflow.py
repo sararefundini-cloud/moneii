@@ -83,4 +83,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(r['status'], 'Needs clarification')
         self.assertEqual(w.list_requests(self.db)[0]['tasks'], [])
 
+    def test_pay_change_requires_date_amounts_and_reason_code(self):
+        self.assertEqual(
+            self.make('Jordan Sample pay changed from $78,000 to $84,000')['status'],
+            'Needs clarification',
+        )
+        request = self.make(
+            'Jordan Sample pay changed from $78,000 to $84,000 effective 2026-05-01',
+            reason_code='promotion',
+        )
+        self.assertEqual(request['status'], 'Pending approval')
+        w.decide(
+            self.db,
+            {'id': request['id'], 'decision': 'approve', 'approver': 'Sam'},
+        )
+        self.assertEqual(self.state()['rate'], '84000.00')
+
 if __name__ == '__main__': unittest.main()

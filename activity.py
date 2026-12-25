@@ -116,6 +116,70 @@ def record_termination(db, request_id, actor, tenant_id, before):
     )
 
 
+def record_compensation_change(db, request_id, actor, tenant_id, before):
+    request = db.execute(
+        'SELECT * FROM requests WHERE id = ?', (request_id,)
+    ).fetchone()
+    if request['kind'] != 'pay_change' or request['status'] != 'Approved':
+        return
+
+    employee = before[request['employee_id']]
+    params = json.loads(request['params'])
+    scope = hashlib.sha256(tenant_id.encode('utf-8')).hexdigest()[:16]
+    person_id = f"person_{scope}_{request['employee_id']}"
+    frequency = 'annual' if params['pay_type'] == 'salary' else 'hourly'
+
+    def submit(operation_id, op, effective_from, payload):
+        result = command_queue.submit_canonical(
+            db,
+            {
+                'operation_id': operation_id,
+                'op': op,
+                'effective_from': effective_from,
+                'payload': payload,
+            },
+            actor_id=actor,
+            tenant_id=tenant_id,
+            role='hr_staff',
+        )
+        if result['status'] not in ('applied', 'duplicate'):
+            raise ValueError(
+                result.get('error') or f"Change was not applied: {result['status']}"
+            )
+
+    if not db.execute(
+        'SELECT 1 FROM persons WHERE tenant_id = ? AND person_id = ?',
+        (tenant_id, person_id),
+    ).fetchone():
+        submit(
+            f'activity-link-{scope}-{request["employee_id"]}',
+            'hire_employee',
+            '2000-01-01',
+            {
+                'person_id': person_id,
+                'legal_name': employee['name'],
+                'state': employee['work_state'],
+                'pay_type': employee['pay_type'],
+                'rate': employee['rate'],
+                'frequency': frequency,
+            },
+        )
+
+    submit(
+        f'activity-compensation-{scope}-{request_id}',
+        'update_compensation',
+        params['date'],
+        {
+            'person_id': person_id,
+            'pay_type': params['pay_type'],
+            'frequency': frequency,
+            'old_rate': params['old_rate'],
+            'rate': params['new_rate'],
+            'reason_code': params['reason_code'],
+        },
+    )
+
+
 def listing(db, tenant_id):
     return [
         dict(row) for row in db.execute(

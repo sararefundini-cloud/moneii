@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any, Optional
 
@@ -190,6 +191,16 @@ def _parse_date(value: Optional[str], field_name: str = "date") -> Optional[str]
         return date.fromisoformat(value).isoformat()
     except ValueError:
         raise ValueError(f"{field_name} must be YYYY-MM-DD")
+
+
+def _parse_amount(value: Any, field_name: str) -> str:
+    try:
+        amount = Decimal(str(value).replace(",", "").replace("$", "").strip())
+        if not amount.is_finite() or amount < 0 or amount > Decimal("1000000000"):
+            raise ValueError
+        return format(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), ".2f")
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{field_name} must be a valid pay amount")
 
 
 def _close_open_version(db: sqlite3.Connection, table: str, id_col: str, entity_id: str,
@@ -421,9 +432,19 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
 def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     """Close previous compensation version and open a new one."""
     p = cmd.payload
-    _require(p, "person_id", "rate")
+    _require(p, "person_id", "rate", "reason_code")
 
     person_id = p["person_id"]
+    new_rate = _parse_amount(p["rate"], "rate")
+    reason_code = p["reason_code"]
+    if (
+        not isinstance(reason_code, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", reason_code)
+    ):
+        raise ValueError("reason_code must be 1-64 letters, digits, '_' or '-'")
+    submitted_old_rate = (
+        _parse_amount(p["old_rate"], "old_rate") if p.get("old_rate") is not None else None
+    )
     effective = _parse_date(cmd.effective_from, "effective_from")
     if not effective:
         raise ValueError("update_compensation requires effective_from")
@@ -448,6 +469,27 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
 
     employment_id = emp["employment_id"]
 
+    current_compensation = db.execute(
+        """
+        SELECT rate, currency, frequency
+        FROM compensations
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (cmd.tenant_id, person_id),
+    ).fetchone()
+    previous_rate = (
+        _parse_amount(current_compensation["rate"], "current rate")
+        if current_compensation
+        else None
+    )
+    if submitted_old_rate is not None:
+        if previous_rate is not None and submitted_old_rate != previous_rate:
+            raise ValueError("old_rate does not match the current compensation")
+        previous_rate = submitted_old_rate
+    if previous_rate is None:
+        raise ValueError("old_rate is required when no current compensation exists")
+
     # Close previous open compensation
     db.execute(
         """
@@ -467,8 +509,9 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            comp_id, cmd.tenant_id, employment_id, person_id, pay_type, str(p["rate"]),
-            p.get("currency", "USD"), p.get("frequency", pay_type),
+            comp_id, cmd.tenant_id, employment_id, person_id, pay_type, new_rate,
+            p.get("currency", current_compensation["currency"] if current_compensation else "USD"),
+            p.get("frequency", current_compensation["frequency"] if current_compensation else pay_type),
             effective, None, cmd.created_at, cmd.actor_id,
         ),
     )
@@ -477,8 +520,11 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "person_id": person_id,
         "employment_id": employment_id,
         "compensation_id": comp_id,
-        "rate": str(p["rate"]),
+        "rate": new_rate,
+        "old_rate": previous_rate,
+        "new_rate": new_rate,
         "pay_type": pay_type,
+        "reason_code": reason_code,
         "effective_from": effective,
     }
 

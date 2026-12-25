@@ -354,7 +354,9 @@ EXAMPLE_UPDATE_COMP = {
         "person_id": "person_xxxxxxxxxxxx",
         "employment_id": "emp_xxxxxxxxxxxx",
         "pay_type": "hourly",
+        "old_rate": "25.00",
         "rate": "28.50",
+        "reason_code": "merit_increase",
         "currency": "USD"
     }
 }
