@@ -15,6 +15,7 @@ import sqlite3
 from datetime import date
 from typing import Any, Optional
 
+import org_graph
 from schema import (
     MutationCommand,
     MutationOp,
@@ -182,6 +183,9 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
 
     person_id = p.get("person_id") or new_id("person_")
     employment_id = new_id("emp_")
+    manager_id = p.get("reports_to_person_id")
+    if p.get("position_title") and manager_id is not None:
+        org_graph.validate_reports_to(db, person_id, manager_id, as_of=effective)
 
     # Person
     db.execute(
@@ -482,6 +486,59 @@ def update_work_location(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     }
 
 
+def set_reports_to(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """Create a new placement version with a validated reporting line."""
+    p = cmd.payload
+    _require(p, "person_id")
+
+    person_id = p["person_id"]
+    effective = _parse_date(cmd.effective_from, "effective_from")
+    if not effective:
+        raise ValueError("set_reports_to requires effective_from")
+
+    placement = db.execute(
+        """
+        SELECT placement_id, employment_id, position_id, org_unit_id
+        FROM placements
+        WHERE person_id = ? AND effective_to IS NULL
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (person_id,),
+    ).fetchone()
+    if not placement:
+        raise ValueError(f"No open placement found for person_id={person_id}")
+
+    manager_id = p.get("reports_to_person_id")
+    org_graph.validate_reports_to(
+        db, person_id, manager_id, as_of=effective
+    )
+
+    db.execute(
+        "UPDATE placements SET effective_to = ? WHERE placement_id = ?",
+        (effective, placement["placement_id"]),
+    )
+    placement_id = new_id("place_")
+    db.execute(
+        """
+        INSERT INTO placements(
+            placement_id, employment_id, person_id, position_id, org_unit_id,
+            reports_to_person_id, effective_from, effective_to, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            placement_id, placement["employment_id"], person_id,
+            placement["position_id"], placement["org_unit_id"], manager_id,
+            effective, None, cmd.created_at, cmd.actor_id,
+        ),
+    )
+    return {
+        "person_id": person_id,
+        "placement_id": placement_id,
+        "reports_to_person_id": manager_id,
+        "effective_from": effective,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
@@ -491,6 +548,7 @@ HANDLERS = {
     MutationOp.TERMINATE_EMPLOYEE: terminate_employee,
     MutationOp.UPDATE_COMPENSATION: update_compensation,
     MutationOp.UPDATE_WORK_LOCATION: update_work_location,
+    MutationOp.SET_REPORTS_TO: set_reports_to,
 }
 
 

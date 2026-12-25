@@ -16,13 +16,14 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import audit_log
 import command_queue
 import mutations
 import org_graph
 import reconciliation
-from schema import MutationOp, new_id
+from schema import MutationOp, command_from_dict, new_id
 
 
 def _fresh_db() -> sqlite3.Connection:
@@ -42,6 +43,35 @@ class MutationLayerTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_setup_migrates_pending_commands_table(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE pending_commands (
+                operation_id TEXT PRIMARY KEY,
+                op TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                effective_from TEXT,
+                created_at TEXT NOT NULL,
+                depends_on TEXT,
+                reason TEXT
+            );
+            INSERT INTO pending_commands VALUES (
+                'op_legacy_pending', 'terminate_employee', 'admin', '{}',
+                '2026-06-01', '2026-01-01', 'person_legacy', 'legacy'
+            );
+        """)
+
+        command_queue.setup(db)
+
+        pending = db.execute(
+            "SELECT actor_role FROM pending_commands WHERE operation_id = ?",
+            ("op_legacy_pending",),
+        ).fetchone()
+        self.assertEqual(pending["actor_role"], "hr_staff")
+
     # ------------------------------------------------------------------
     # 1. Out-of-order lifecycle
     # ------------------------------------------------------------------
@@ -50,30 +80,44 @@ class MutationLayerTests(unittest.TestCase):
         person_id = "person_order_test"
 
         # Terminate references a person that does not exist yet
-        term = command_queue.submit(self.db, {
+        term_command = {
             "operation_id": "op_term_early",
             "op": "terminate_employee",
             "actor_id": "admin",
             "effective_from": "2026-06-01",
             "payload": {"person_id": person_id, "notes": "early term"},
-        }, role="admin")
+        }
+        term = command_queue.submit(self.db, term_command, role="admin")
         self.assertEqual(term["status"], "pending")
+        pending = command_queue.list_pending(self.db)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["actor_role"], "admin")
+
+        duplicate = command_queue.submit(self.db, term_command, role="admin")
+        self.assertEqual(duplicate["status"], "duplicate")
         self.assertEqual(len(command_queue.list_pending(self.db)), 1)
 
         # Hire the person — should flush the pending terminate
-        hire = command_queue.submit(self.db, {
-            "operation_id": "op_hire_1",
-            "op": "hire_employee",
-            "actor_id": "admin",
-            "effective_from": "2026-01-01",
-            "payload": {
-                "person_id": person_id,
-                "legal_name": "Order Test",
-                "rate": "20.00",
-                "pay_type": "hourly",
-                "state": "Indiana",
-            },
-        }, role="admin")
+        with patch.object(
+            command_queue, "_check_rbac", wraps=command_queue._check_rbac
+        ) as check_rbac:
+            hire = command_queue.submit(self.db, {
+                "operation_id": "op_hire_1",
+                "op": "hire_employee",
+                "actor_id": "admin",
+                "effective_from": "2026-01-01",
+                "payload": {
+                    "person_id": person_id,
+                    "legal_name": "Order Test",
+                    "rate": "20.00",
+                    "pay_type": "hourly",
+                    "state": "Indiana",
+                },
+            }, role="hr_staff")
+        self.assertEqual(
+            [call.args[1] for call in check_rbac.call_args_list],
+            ["hr_staff", "admin"],
+        )
         self.assertEqual(hire["status"], "applied")
         self.assertTrue(any(f.get("status") == "applied" for f in hire.get("flushed", [])))
 
@@ -238,6 +282,47 @@ class MutationLayerTests(unittest.TestCase):
         # Self-report also rejected
         with self.assertRaises(ValueError):
             org_graph.validate_reports_to(self.db, pid_a, pid_a)
+
+    def test_set_reports_to_rejects_manager_cycle(self):
+        hires = []
+        for operation_id, name in [
+            ("op_hire_cycle_a", "Cycle A"),
+            ("op_hire_cycle_b", "Cycle B"),
+        ]:
+            hires.append(command_queue.submit(self.db, {
+                "operation_id": operation_id,
+                "op": "hire_employee",
+                "actor_id": "admin",
+                "effective_from": "2026-01-01",
+                "payload": {"legal_name": name, "position_title": "Employee"},
+            }, role="admin"))
+
+        person_a = hires[0]["result"]["person_id"]
+        person_b = hires[1]["result"]["person_id"]
+        first_line = command_queue.submit(self.db, {
+            "operation_id": "op_reports_a_to_b",
+            "op": "set_reports_to",
+            "actor_id": "admin",
+            "effective_from": "2026-02-01",
+            "payload": {
+                "person_id": person_a,
+                "reports_to_person_id": person_b,
+            },
+        }, role="admin")
+        self.assertEqual(first_line["status"], "applied")
+
+        cycle_command = command_from_dict({
+            "operation_id": "op_reports_b_to_a",
+            "op": "set_reports_to",
+            "actor_id": "admin",
+            "effective_from": "2026-02-01",
+            "payload": {
+                "person_id": person_b,
+                "reports_to_person_id": person_a,
+            },
+        })
+        with self.assertRaisesRegex(ValueError, "reporting cycle"):
+            mutations.apply_mutation(self.db, cycle_command)
 
     # ------------------------------------------------------------------
     # 5. Malformed / unauthorized rejection without corruption

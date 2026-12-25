@@ -1,3 +1,5 @@
+**Moneii is a Python/SQLite HRIS controls prototype using synthetic data only; no real employee data is used.**
+
 # Moneii: a local HRIS prototype
 
 A portfolio project exploring HR workflows: audit findings review, approvals with separation of duties, benefits exceptions, employee history, job descriptions and wage reference data. Python standard library and SQLite. All people and data are fictional.

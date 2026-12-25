@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS pending_commands (
     operation_id    TEXT PRIMARY KEY,
     op              TEXT NOT NULL,
     actor_id        TEXT NOT NULL,
+    actor_role      TEXT NOT NULL,
     payload_json    TEXT NOT NULL,
     effective_from  TEXT,
     created_at      TEXT NOT NULL,
@@ -55,6 +56,14 @@ def setup(db: sqlite3.Connection) -> None:
     mutations.setup(db)
     audit_log.setup(db)
     db.executescript(PENDING_DDL)
+    pending_columns = {
+        row[1] for row in db.execute("PRAGMA table_info(pending_commands)")
+    }
+    if "actor_role" not in pending_columns:
+        db.execute(
+            "ALTER TABLE pending_commands "
+            "ADD COLUMN actor_role TEXT NOT NULL DEFAULT 'hr_staff'"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -168,24 +177,32 @@ def submit(
     # 3. Dependency check → buffer if needed
     depends_on = _resolve_dependency(cmd)
     if depends_on and not _person_exists(db, depends_on):
-        db.execute(
-            """
-            INSERT OR REPLACE INTO pending_commands(
-                operation_id, op, actor_id, payload_json,
-                effective_from, created_at, depends_on, reason
-            ) VALUES (?,?,?,?,?,?,?,?)
-            """,
-            (
-                cmd.operation_id,
-                cmd.op.value,
-                cmd.actor_id,
-                json.dumps(cmd.payload),
-                cmd.effective_from,
-                cmd.created_at,
-                depends_on,
-                f"Waiting for person_id={depends_on}",
-            ),
-        )
+        try:
+            db.execute(
+                """
+                INSERT INTO pending_commands(
+                    operation_id, op, actor_id, actor_role, payload_json,
+                    effective_from, created_at, depends_on, reason
+                ) VALUES (?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    cmd.operation_id,
+                    cmd.op.value,
+                    cmd.actor_id,
+                    role,
+                    json.dumps(cmd.payload),
+                    cmd.effective_from,
+                    cmd.created_at,
+                    depends_on,
+                    f"Waiting for person_id={depends_on}",
+                ),
+            )
+        except sqlite3.IntegrityError:
+            return {
+                "status": "duplicate",
+                "operation_id": cmd.operation_id,
+                "detail": "operation_id already pending; no changes made",
+            }
         return {
             "status": "pending",
             "operation_id": cmd.operation_id,
@@ -235,7 +252,7 @@ def submit(
     # 5. Flush any pending commands unblocked by this hire
     flushed = []
     if cmd.op == MutationOp.HIRE_EMPLOYEE and result.get("person_id"):
-        flushed = _flush_pending(db, result["person_id"], role=role)
+        flushed = _flush_pending(db, result["person_id"])
 
     return {
         "status": "applied",
@@ -249,8 +266,6 @@ def submit(
 def _flush_pending(
     db: sqlite3.Connection,
     person_id: str,
-    *,
-    role: str,
 ) -> list[dict]:
     """
     Re-submit any buffered commands that were waiting on this person_id.
@@ -274,7 +289,7 @@ def _flush_pending(
             "DELETE FROM pending_commands WHERE operation_id = ?",
             (row["operation_id"],),
         )
-        outcome = submit(db, raw, role=role)
+        outcome = submit(db, raw, role=row["actor_role"])
         results.append(outcome)
 
     return results
