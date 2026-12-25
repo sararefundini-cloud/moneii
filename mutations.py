@@ -12,7 +12,7 @@ They are pure "apply this validated change" helpers.
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any, Optional
@@ -152,9 +152,48 @@ CREATE INDEX IF NOT EXISTS idx_comp_person ON compensations(person_id);
 CREATE INDEX IF NOT EXISTS idx_loc_person ON work_locations_v2(person_id);
 """
 
+JD_REVIEW_DDL = """
+CREATE TABLE IF NOT EXISTS jd_reviews (
+    review_id          INTEGER PRIMARY KEY,
+    tenant_id          TEXT NOT NULL,
+    jd_id              TEXT NOT NULL,
+    job_id             TEXT,
+    role               TEXT,
+    jd_version         INTEGER NOT NULL,
+    job_level          TEXT,
+    status             TEXT NOT NULL,
+    source_event       TEXT,
+    last_reviewed_at   TEXT,
+    reviewed_by        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jd_reviews_lookup
+    ON jd_reviews(tenant_id, jd_id, jd_version, last_reviewed_at);
+CREATE INDEX IF NOT EXISTS idx_jd_reviews_job
+    ON jd_reviews(tenant_id, job_id, jd_version, last_reviewed_at);
+
+CREATE TABLE IF NOT EXISTS role_evolution_versions (
+    evolution_id       INTEGER PRIMARY KEY,
+    tenant_id          TEXT NOT NULL,
+    role_key           TEXT NOT NULL,
+    role               TEXT,
+    job_id             TEXT,
+    version            INTEGER NOT NULL,
+    jd_id              TEXT NOT NULL,
+    jd_version         INTEGER NOT NULL,
+    job_level          TEXT,
+    status             TEXT NOT NULL,
+    source_event       TEXT,
+    recorded_at        TEXT NOT NULL,
+    recorded_by        TEXT NOT NULL,
+    UNIQUE(tenant_id, role_key, version)
+);
+"""
+
 
 def setup(db: sqlite3.Connection) -> None:
     db.executescript(CANONICAL_DDL)
+    db.executescript(JD_REVIEW_DDL)
     for table in (
         "persons",
         "employments",
@@ -192,6 +231,297 @@ def setup(db: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _reviewed_date(value: Optional[str]) -> Optional[date]:
+    if not value:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("last_reviewed_at must be an ISO date or timestamp")
+    try:
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.date()
+    except ValueError:
+        raise ValueError("last_reviewed_at must be an ISO date or timestamp")
+
+
+def _role_key(role: Optional[str], job_id: Optional[str]) -> Optional[str]:
+    if role:
+        return f"role:{role}"
+    if job_id:
+        return f"job:{job_id}"
+    return None
+
+
+def _record_role_evolution(
+    db: sqlite3.Connection,
+    *,
+    tenant_id: str,
+    jd_id: str,
+    job_id: Optional[str],
+    role: Optional[str],
+    jd_version: int,
+    job_level: Optional[str],
+    status: str,
+    source_event: Optional[str],
+    reviewed_by: str,
+    recorded_at: str,
+) -> Optional[int]:
+    role_key = _role_key(role, job_id)
+    if role_key is None:
+        return None
+
+    previous = db.execute(
+        """
+        SELECT version, jd_id, jd_version, job_level, status
+        FROM role_evolution_versions
+        WHERE tenant_id = ? AND role_key = ?
+        ORDER BY version DESC LIMIT 1
+        """,
+        (tenant_id, role_key),
+    ).fetchone()
+    snapshot = (jd_id, jd_version, job_level, status)
+    if previous and (
+        previous["jd_id"], previous["jd_version"], previous["job_level"],
+        previous["status"],
+    ) == snapshot:
+        return int(previous["version"])
+
+    version = (int(previous["version"]) + 1) if previous else 1
+    db.execute(
+        """
+        INSERT INTO role_evolution_versions(
+            tenant_id, role_key, role, job_id, version, jd_id, jd_version,
+            job_level, status, source_event, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            tenant_id, role_key, role, job_id, version, jd_id, jd_version,
+            job_level, status, source_event, recorded_at, reviewed_by,
+        ),
+    )
+    return version
+
+
+def record_jd_review(
+    db: sqlite3.Connection,
+    review: dict,
+    *,
+    tenant_id: str,
+    actor_id: str,
+) -> dict:
+    """Append a JD review and a role-evolution snapshot without editing its template."""
+    if not isinstance(review, dict):
+        raise ValueError("JD review must be an object")
+    jd_id = review.get("jd_id")
+    job_id = review.get("job_id")
+    role = review.get("role")
+    jd_version = review.get("jd_version")
+    status = review.get("status")
+    reviewed_by = review.get("reviewed_by") or actor_id
+    last_reviewed_at = review.get("last_reviewed_at") or datetime.now(
+        timezone.utc
+    ).isoformat()
+    source_event = review.get("source_event")
+    job_id = str(job_id) if job_id is not None else None
+
+    if jd_id in (None, "") and job_id:
+        jd_id = job_id
+    if not isinstance(jd_id, (str, int)) or not str(jd_id).strip():
+        raise ValueError("jd_id or job_id is required")
+    if not isinstance(jd_version, int) or isinstance(jd_version, bool) or jd_version < 1:
+        raise ValueError("jd_version must be a positive integer")
+    if role is not None and (
+        not isinstance(role, str) or not role.strip() or len(role) > 200
+    ):
+        raise ValueError("role must be 1-200 characters")
+    if job_id is not None and (not job_id.strip() or len(job_id) > 100):
+        raise ValueError("job_id must be 1-100 characters")
+    if status not in ("ACTIVE", "INACTIVE", "Draft", "Approved"):
+        raise ValueError("status must be ACTIVE, INACTIVE, Draft, or Approved")
+    if not isinstance(reviewed_by, str) or not reviewed_by.strip():
+        raise ValueError("reviewed_by is required")
+    reviewed_date = _reviewed_date(last_reviewed_at)
+    if reviewed_date is None:
+        raise ValueError("last_reviewed_at is required")
+    if source_event is not None and (
+        not isinstance(source_event, str) or not source_event.strip()
+    ):
+        raise ValueError("source_event must be non-empty text")
+    job_level = review.get("job_level")
+    if job_level is not None and (
+        not isinstance(job_level, str) or not job_level.strip() or len(job_level) > 100
+    ):
+        raise ValueError("job_level must be 1-100 characters")
+
+    jd_id = str(jd_id).strip()
+    role = role.strip() if role else None
+    reviewed_by = reviewed_by.strip()
+    status = status.upper()
+    if source_event:
+        source_event = source_event.strip()
+    db.execute(
+        """
+        INSERT INTO jd_reviews(
+            tenant_id, jd_id, job_id, role, jd_version, job_level, status,
+            source_event, last_reviewed_at, reviewed_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            tenant_id, jd_id, job_id, role, jd_version, job_level, status,
+            source_event, last_reviewed_at, reviewed_by,
+        ),
+    )
+    evolution_version = _record_role_evolution(
+        db,
+        tenant_id=tenant_id,
+        jd_id=jd_id,
+        job_id=job_id,
+        role=role,
+        jd_version=jd_version,
+        job_level=job_level,
+        status=status,
+        source_event=source_event,
+        reviewed_by=reviewed_by,
+        recorded_at=last_reviewed_at,
+    )
+    return {
+        "jd_id": jd_id,
+        "job_id": job_id,
+        "role": role,
+        "jd_version": jd_version,
+        "job_level": job_level,
+        "status": status,
+        "source_event": source_event,
+        "last_reviewed_at": last_reviewed_at,
+        "reviewed_by": reviewed_by,
+        "role_evolution_version": evolution_version,
+    }
+
+
+def _find_jd_review(db: sqlite3.Connection, tenant_id: str, payload: dict):
+    jd_id = payload.get("jd_id")
+    job_id = payload.get("job_id")
+    role = payload.get("role")
+    jd_version = payload.get("jd_version")
+    clauses = ["tenant_id = ?"]
+    params: list[Any] = [tenant_id]
+    if jd_id is not None:
+        clauses.append("jd_id = ?")
+        params.append(str(jd_id))
+    elif job_id is not None:
+        clauses.append("(job_id = ? OR jd_id = ?)")
+        params.extend((str(job_id), str(job_id)))
+    elif role:
+        clauses.append("role = ?")
+        params.append(role)
+    else:
+        return None
+    if jd_version is not None:
+        try:
+            version = int(jd_version)
+        except (TypeError, ValueError):
+            return None
+        clauses.append("jd_version = ?")
+        params.append(version)
+    row = db.execute(
+        f"""
+        SELECT * FROM jd_reviews
+        WHERE {' AND '.join(clauses)}
+        ORDER BY last_reviewed_at DESC, review_id DESC
+        LIMIT 1
+        """,
+        params,
+    ).fetchone()
+    return row
+
+
+def _jd_gate(
+    db: sqlite3.Connection,
+    cmd: MutationCommand,
+    *,
+    for_hire: bool = False,
+) -> dict:
+    p = cmd.payload
+    promotion_backfill = (
+        p.get("promotion_backfill") is True
+        or str(p.get("reason_code", "")).lower() == "promotion_backfill"
+        or str(p.get("source_event", "")).lower() == "promotion_backfill"
+    )
+    if not any(
+        p.get(field) not in (None, "")
+        for field in (
+            "jd_id", "job_id", "role", "jd_version", "job_level", "hire_level",
+            "source_event",
+        )
+    ) and not promotion_backfill:
+        return {}
+
+    issues: list[tuple[str, str]] = []
+    hire_level = p.get("hire_level")
+    job_level = p.get("job_level")
+    if for_hire and hire_level is not None and job_level is not None:
+        if str(job_level).strip() != str(hire_level).strip():
+            issues.append((
+                "JD_LEVEL_MISMATCH",
+                f"job_level {job_level!r} does not match hire_level {hire_level!r}",
+            ))
+
+    review = _find_jd_review(db, cmd.tenant_id, p)
+    if review is None:
+        issues.append(("JD_REVIEW_REQUIRED", "No matching JD review exists"))
+    else:
+        if review["status"] != "ACTIVE":
+            issues.append(("JD_REVIEW_REQUIRED", "The JD review is not ACTIVE"))
+        if not review["reviewed_by"] or not _reviewed_date(review["last_reviewed_at"]):
+            issues.append(("JD_REVIEW_REQUIRED", "The JD review is incomplete"))
+        if not for_hire:
+            reviewed_date = _reviewed_date(review["last_reviewed_at"])
+            if reviewed_date and (date.today() - reviewed_date).days > 365:
+                issues.append(("JD_REVIEW_REQUIRED", "The JD review is older than 365 days"))
+        if promotion_backfill and not review["source_event"]:
+            issues.append((
+                "JD_REVIEW_REQUIRED",
+                "promotion_backfill requires a reviewed source_event",
+            ))
+        requested_event = p.get("source_event")
+        if (
+            promotion_backfill
+            and requested_event
+            and review["source_event"] != requested_event
+        ):
+            issues.append((
+                "JD_REVIEW_REQUIRED",
+                "The JD review does not cover this promotion_backfill source_event",
+            ))
+
+    override = p.get("jd_gate_override") is True or p.get("jd_review_override") is True
+    override_reason = p.get("override_reason")
+    if override and (
+        not isinstance(override_reason, str) or not override_reason.strip()
+    ):
+        raise ValueError("JD gate override requires a non-empty override_reason")
+    if issues and not override:
+        code, detail = issues[0]
+        raise ValueError(f"{code}: {detail}")
+
+    result = {
+        "jd_id": review["jd_id"] if review else p.get("jd_id") or p.get("job_id"),
+        "jd_version": review["jd_version"] if review else p.get("jd_version"),
+        "job_level": review["job_level"] if review else job_level,
+        "status": review["status"] if review else None,
+    }
+    if override and issues:
+        result["jd_gate_override"] = {
+            "reason": override_reason.strip(),
+            "overridden_checks": [
+                {"code": code, "detail": detail} for code, detail in issues
+            ],
+        }
+    return result
+
 
 def _require(payload: dict, *keys: str) -> None:
     missing = [k for k in keys if k not in payload or payload[k] in (None, "")]
@@ -257,6 +587,7 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     """
     p = cmd.payload
     _require(p, "legal_name")
+    jd_gate = _jd_gate(db, cmd, for_hire=True)
     reason_code = p.get("reason_code")
     if reason_code is not None and (
         not isinstance(reason_code, str)
@@ -308,6 +639,7 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "person_id": person_id,
         "employment_id": employment_id,
         "created": ["person", "employment"],
+        "jd_gate": jd_gate,
     }
     if reason_code is not None:
         result["reason_code"] = reason_code
@@ -558,6 +890,7 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     """Close previous compensation version and open a new one."""
     p = cmd.payload
     _require(p, "person_id", "rate", "reason_code")
+    jd_gate = _jd_gate(db, cmd)
 
     person_id = p["person_id"]
     new_rate = _parse_amount(p["rate"], "rate")
@@ -651,6 +984,7 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "pay_type": pay_type,
         "reason_code": reason_code,
         "effective_from": effective,
+        "jd_gate": jd_gate,
     }
 
 

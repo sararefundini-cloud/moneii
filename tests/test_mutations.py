@@ -16,11 +16,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import audit_log
 import command_queue
+import job_descriptions
 import mutations
 import org_graph
 import reconciliation
@@ -44,6 +46,60 @@ class MutationLayerTests(unittest.TestCase):
     def _submit(self, raw, *, role="hr_staff"):
         command = {"tenant_id": "demo-co", **raw}
         return command_queue.submit(self.db, command, role=role)
+
+    def _record_jd_review(
+        self,
+        *,
+        tenant_id="tenant-a",
+        jd_id="jd-1",
+        job_id="job-1",
+        role_name="Analyst",
+        jd_version=1,
+        job_level="L3",
+        status="ACTIVE",
+        source_event="jd_review",
+        last_reviewed_at=None,
+    ):
+        return mutations.record_jd_review(
+            self.db,
+            {
+                "jd_id": jd_id,
+                "job_id": job_id,
+                "role": role_name,
+                "jd_version": jd_version,
+                "job_level": job_level,
+                "status": status,
+                "source_event": source_event,
+                "last_reviewed_at": last_reviewed_at or date.today().isoformat(),
+                "reviewed_by": "jd_reviewer",
+            },
+            tenant_id=tenant_id,
+            actor_id="jd_reviewer",
+        )
+
+    def _jd_hire(self, *, person_id, operation_id, tenant_id="tenant-a", **extra):
+        payload = {
+            "person_id": person_id,
+            "legal_name": "JD Gate Person",
+            "reason_code": "new_hire",
+            "jd_id": "jd-1",
+            "job_id": "job-1",
+            "role": "Analyst",
+            "jd_version": 1,
+            "job_level": "L3",
+            "hire_level": "L3",
+            "rate": "25.00",
+            "pay_type": "hourly",
+        }
+        payload.update(extra)
+        return self._submit({
+            "tenant_id": tenant_id,
+            "operation_id": operation_id,
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": payload,
+        }, role="admin")
 
     def tearDown(self):
         self.db.close()
@@ -689,6 +745,206 @@ class MutationLayerTests(unittest.TestCase):
         )
         self.assertEqual(
             audit_log.get_by_operation(self.db, "tenant-b", "op_cross_tenant_pay"),
+            [],
+        )
+
+    def test_pay_change_requires_matching_jd_review(self):
+        self._record_jd_review(tenant_id="tenant-a")
+        hired = self._jd_hire(
+            person_id="person_jd_pay_missing",
+            operation_id="op_jd_pay_missing_hire",
+        )
+        self.assertEqual(hired["status"], "applied")
+
+        with self.assertRaisesRegex(ValueError, "JD_REVIEW_REQUIRED"):
+            self._submit({
+                "tenant_id": "tenant-a",
+                "operation_id": "op_jd_pay_missing",
+                "op": "update_compensation",
+                "actor_id": "admin",
+                "effective_from": "2026-04-01",
+                "payload": {
+                    "person_id": "person_jd_pay_missing",
+                    "jd_id": "jd-unreviewed",
+                    "rate": "30.00",
+                    "pay_type": "hourly",
+                    "reason_code": "merit_increase",
+                },
+            }, role="admin")
+
+    def test_pay_change_rejects_jd_review_older_than_365_days(self):
+        stale_review_date = (date.today() - timedelta(days=366)).isoformat()
+        self._record_jd_review(
+            tenant_id="tenant-a",
+            last_reviewed_at=stale_review_date,
+        )
+        hired = self._jd_hire(
+            person_id="person_jd_pay_stale",
+            operation_id="op_jd_pay_stale_hire",
+        )
+        self.assertEqual(hired["status"], "applied")
+
+        with self.assertRaisesRegex(ValueError, "JD_REVIEW_REQUIRED"):
+            self._submit({
+                "tenant_id": "tenant-a",
+                "operation_id": "op_jd_pay_stale",
+                "op": "update_compensation",
+                "actor_id": "admin",
+                "effective_from": "2026-04-01",
+                "payload": {
+                    "person_id": "person_jd_pay_stale",
+                    "jd_id": "jd-1",
+                    "jd_version": 1,
+                    "rate": "30.00",
+                    "pay_type": "hourly",
+                    "reason_code": "merit_increase",
+                },
+            }, role="admin")
+
+    def test_pay_change_applies_with_fresh_active_jd_review(self):
+        self._record_jd_review(tenant_id="tenant-a")
+        hired = self._jd_hire(
+            person_id="person_jd_pay_fresh",
+            operation_id="op_jd_pay_fresh_hire",
+        )
+        self.assertEqual(hired["status"], "applied")
+        updated = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_jd_pay_fresh",
+            "op": "update_compensation",
+            "actor_id": "admin",
+            "effective_from": "2026-04-01",
+            "payload": {
+                "person_id": "person_jd_pay_fresh",
+                "jd_id": "jd-1",
+                "jd_version": 1,
+                "rate": "30.00",
+                "pay_type": "hourly",
+                "reason_code": "merit_increase",
+            },
+        }, role="admin")
+        self.assertEqual(updated["status"], "applied")
+
+    def test_hire_requires_active_jd_review(self):
+        self._record_jd_review(tenant_id="tenant-a", status="INACTIVE")
+        with self.assertRaisesRegex(ValueError, "JD_REVIEW_REQUIRED"):
+            self._jd_hire(
+                person_id="person_jd_inactive",
+                operation_id="op_jd_inactive_hire",
+            )
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM persons WHERE person_id = 'person_jd_inactive'"
+        ).fetchone())
+
+    def test_hire_rejects_jd_level_mismatch(self):
+        self._record_jd_review(tenant_id="tenant-a")
+        with self.assertRaisesRegex(ValueError, "JD_LEVEL_MISMATCH"):
+            self._jd_hire(
+                person_id="person_jd_level_mismatch",
+                operation_id="op_jd_level_mismatch",
+                hire_level="L4",
+            )
+
+    def test_hire_requires_reviewed_promotion_backfill_source_event(self):
+        self._record_jd_review(tenant_id="tenant-a", source_event=None)
+        with self.assertRaisesRegex(ValueError, "JD_REVIEW_REQUIRED"):
+            self._jd_hire(
+                person_id="person_jd_backfill",
+                operation_id="op_jd_backfill",
+                promotion_backfill=True,
+                source_event="promotion_backfill",
+            )
+
+        self._record_jd_review(
+            tenant_id="tenant-a",
+            source_event="promotion_backfill",
+        )
+        applied = self._jd_hire(
+            person_id="person_jd_backfill",
+            operation_id="op_jd_backfill",
+            promotion_backfill=True,
+            source_event="promotion_backfill",
+        )
+        self.assertEqual(applied["status"], "applied")
+
+    def test_role_evolution_versions_without_mutating_baseline_jd(self):
+        job_descriptions.setup(self.db)
+        jd_id = job_descriptions.draft(
+            self.db,
+            {
+                "job_title": "Analyst",
+                "department": "Finance",
+                "summary": "Baseline summary",
+                "duties": "Baseline duties",
+                "qualifications": "Baseline qualifications",
+            },
+            "jd_author",
+        )
+        self._record_jd_review(
+            tenant_id="tenant-a",
+            jd_id=str(jd_id),
+            job_id=str(jd_id),
+            role_name="Analyst",
+            job_level="L2",
+        )
+        self._record_jd_review(
+            tenant_id="tenant-a",
+            jd_id=str(jd_id),
+            job_id=str(jd_id),
+            role_name="Analyst",
+            job_level="L3",
+            source_event="role_evolution",
+        )
+
+        evolution = self.db.execute(
+            """
+            SELECT version, job_level FROM role_evolution_versions
+            WHERE tenant_id = 'tenant-a' AND role_key = 'role:Analyst'
+            ORDER BY version
+            """
+        ).fetchall()
+        self.assertEqual(
+            [(row["version"], row["job_level"]) for row in evolution],
+            [(1, "L2"), (2, "L3")],
+        )
+        baseline = self.db.execute(
+            "SELECT version, summary, duties, qualifications, status "
+            "FROM jd_versions WHERE job_id = ?",
+            (jd_id,),
+        ).fetchall()
+        self.assertEqual(
+            [tuple(row) for row in baseline],
+            [(1, "Baseline summary", "Baseline duties", "Baseline qualifications", "Draft")],
+        )
+
+    def test_jd_override_is_audited_and_review_is_tenant_scoped(self):
+        self._record_jd_review(tenant_id="tenant-a")
+        with self.assertRaisesRegex(ValueError, "JD_REVIEW_REQUIRED"):
+            self._jd_hire(
+                person_id="person_jd_cross_tenant",
+                operation_id="op_jd_cross_tenant",
+                tenant_id="tenant-b",
+            )
+
+        applied = self._jd_hire(
+            person_id="person_jd_cross_tenant",
+            operation_id="op_jd_cross_tenant",
+            tenant_id="tenant-b",
+            jd_gate_override=True,
+            override_reason="Emergency hire approved by HR leadership",
+        )
+        self.assertEqual(applied["status"], "applied")
+        event = audit_log.get_by_operation(
+            self.db, "tenant-b", "op_jd_cross_tenant"
+        )[0]
+        self.assertEqual(
+            event["after"]["jd_gate"]["jd_gate_override"]["reason"],
+            "Emergency hire approved by HR leadership",
+        )
+        self.assertEqual(
+            audit_log.get_by_operation(
+                self.db, "tenant-a", "op_jd_cross_tenant"
+            ),
             [],
         )
 
