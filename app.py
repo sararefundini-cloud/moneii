@@ -2,7 +2,7 @@
 import csv, io, ipaddress, json, sqlite3, os, logging
 from contextlib import contextmanager
 import benefits, workflow, auth, hr_core, job_descriptions, performance, compensation_sources
-import command_queue, audit_log, reconciliation
+import activity, command_queue, audit_log, reconciliation
 from http.cookies import SimpleCookie
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date, datetime, timezone
@@ -13,6 +13,11 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get('MONEII_DB', str(ROOT / 'data' / 'demo.sqlite3')))
 SEED = ROOT / 'data' / 'audit_findings.csv'
+AUDIT_CSV_COLUMNS = (
+    'event_id', 'operation_id', 'tenant_id', 'op', 'actor_id',
+    'entity_type', 'entity_id', 'effective_date', 'recorded_at',
+    'schema_version', 'before_json', 'after_json', 'detail',
+)
 
 
 def connect():
@@ -136,6 +141,92 @@ def audit(db, action, entity, detail):
                (datetime.now(timezone.utc).isoformat(),action,entity,detail))
 
 
+def import_audit_csv(db, content, tenant_id):
+    try:
+        reader = csv.DictReader(io.StringIO(content, newline=''))
+        headers = reader.fieldnames
+        if (headers is None or len(headers) != len(set(headers))
+                or set(headers) != set(AUDIT_CSV_COLUMNS)):
+            raise ValueError('CSV header does not match the audit export format')
+        rows = list(reader)
+    except csv.Error as exc:
+        raise ValueError('Invalid audit CSV') from exc
+
+    if not rows:
+        raise ValueError('CSV must contain at least one audit event')
+    if len(rows) > 500:
+        raise ValueError('CSV contains too many audit events')
+
+    seen_event_ids = set()
+    operation_metadata = {}
+    for row in rows:
+        if None in row or any(row.get(column) is None for column in AUDIT_CSV_COLUMNS):
+            raise ValueError('CSV row has an invalid number of fields')
+        if row['tenant_id'] != tenant_id:
+            raise ValueError('CSV row tenant_id does not match the authenticated tenant')
+        for column in ('event_id', 'operation_id', 'op', 'actor_id', 'entity_type',
+                       'entity_id', 'recorded_at', 'schema_version'):
+            if not row[column].strip():
+                raise ValueError(f'CSV row is missing {column}')
+        if row['event_id'] in seen_event_ids:
+            raise ValueError('CSV contains a duplicate event_id')
+        seen_event_ids.add(row['event_id'])
+        for column in ('before_json', 'after_json'):
+            if row[column]:
+                try:
+                    json.loads(row[column])
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f'CSV row has invalid {column}') from exc
+
+        metadata = (row['tenant_id'], row['op'], row['actor_id'])
+        existing_metadata = operation_metadata.setdefault(row['operation_id'], metadata)
+        if existing_metadata != metadata:
+            raise ValueError('CSV rows conflict on operation_id')
+
+    for event_id in seen_event_ids:
+        if db.execute(
+            'SELECT 1 FROM audit_events WHERE event_id = ?', (event_id,)
+        ).fetchone():
+            raise ValueError('CSV contains an event_id that already exists')
+
+    for operation_id, (row_tenant, op, actor_id) in operation_metadata.items():
+        existing = db.execute(
+            'SELECT tenant_id, op, actor_id FROM applied_operations WHERE operation_id = ?',
+            (operation_id,),
+        ).fetchone()
+        if existing:
+            if existing['tenant_id'] != tenant_id:
+                raise ValueError('CSV operation_id belongs to another tenant')
+            if (existing['op'], existing['actor_id']) != (op, actor_id):
+                raise ValueError('CSV operation_id conflicts with existing audit metadata')
+        else:
+            first_row = next(row for row in rows if row['operation_id'] == operation_id)
+            db.execute(
+                '''
+                INSERT INTO applied_operations
+                    (operation_id, tenant_id, applied_at, op, actor_id)
+                VALUES (?, ?, ?, ?, ?)
+                ''',
+                (operation_id, row_tenant, first_row['recorded_at'], op, actor_id),
+            )
+
+    db.executemany(
+        '''
+        INSERT INTO audit_events (
+            event_id, operation_id, tenant_id, op, actor_id, entity_type,
+            entity_id, effective_date, recorded_at, schema_version,
+            before_json, after_json, detail
+        ) VALUES (
+            :event_id, :operation_id, :tenant_id, :op, :actor_id, :entity_type,
+            :entity_id, :effective_date, :recorded_at, :schema_version,
+            :before_json, :after_json, :detail
+        )
+        ''',
+        rows,
+    )
+    return len(rows)
+
+
 class Handler(BaseHTTPRequestHandler):
     def is_https_request(self):
         if HTTPS_ENABLED:
@@ -195,6 +286,17 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(obj,dict): raise ValueError('Expected JSON object')
         return obj
 
+    def csv_body(self):
+        if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'text/csv':
+            raise ValueError('Content-Type must be text/csv')
+        try: n = int(self.headers.get('Content-Length', '0'))
+        except ValueError: raise ValueError('Invalid Content-Length')
+        if n <= 0 or n > 20000: raise ValueError('Invalid or oversized request body')
+        raw = self.rfile.read(n)
+        if len(raw) != n: raise ValueError('Incomplete request body')
+        try: return raw.decode('utf-8-sig')
+        except UnicodeDecodeError as exc: raise ValueError('CSV must be UTF-8') from exc
+
     def _get(self):
         try: self.check_origin()
         except PermissionError as e: return self.respond(403,{'error':str(e)})
@@ -241,16 +343,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200,workflow.employees(db))
                 if path=='/api/payroll':
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM payroll_runs ORDER BY id DESC LIMIT 100')])
+                if path=='/api/activity':
+                    return self.respond(200,activity.listing(db,user['tenant_id']))
                 if path=='/api/events':
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 200')])
                 if path=='/api/mutations/audit':
                     return self.respond(200, audit_log.list_events(db, tenant_id=user['tenant_id'], limit=200))
                 if path=='/api/audit/export':
-                    columns = (
-                        'event_id', 'operation_id', 'tenant_id', 'op', 'actor_id',
-                        'entity_type', 'entity_id', 'effective_date', 'recorded_at',
-                        'schema_version', 'before_json', 'after_json', 'detail',
-                    )
                     rows = db.execute(
                         '''
                         SELECT event_id, operation_id, tenant_id, op, actor_id,
@@ -263,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                         (user['tenant_id'],),
                     ).fetchall()
                     output = io.StringIO(newline='')
-                    writer = csv.DictWriter(output, fieldnames=columns, lineterminator='\n')
+                    writer = csv.DictWriter(output, fieldnames=AUDIT_CSV_COLUMNS, lineterminator='\n')
                     writer.writeheader()
                     writer.writerows(dict(row) for row in rows)
                     return self.respond(
@@ -296,6 +395,17 @@ class Handler(BaseHTTPRequestHandler):
         path=urlparse(self.path).path
         try:
             self.check_origin()
+            if path == '/api/audit/import':
+                with session() as db:
+                    user = self.current_user(db)
+                    if user is None:
+                        return self.respond(401, {'error': 'Sign in required'})
+                    if user['role'] not in HR:
+                        return self.respond(403, {'error': 'Your role cannot do this'})
+                    imported = import_audit_csv(
+                        db, self.csv_body(), user['tenant_id'],
+                    )
+                    return self.respond(201, {'imported': imported})
             data=self.body()
             with session() as db:
                 if path=='/api/login':
@@ -345,7 +455,12 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/requests/create':
                     return self.respond(201,workflow.create(db,data))
                 if path=='/api/requests/decide':
-                    return self.respond(200,{'id':workflow.decide(db,data),'ok':True})
+                    before=activity.states(db)
+                    rid=workflow.decide(db,data)
+                    activity.record_relocation(
+                        db,rid,user['username'],user['tenant_id'],before
+                    )
+                    return self.respond(200,{'id':rid,'ok':True})
                 if path=='/api/requests/task':
                     return self.respond(200,{'id':workflow.complete_task(db,data,user['username'],user['role']),'ok':True})
                 if path=='/api/findings/update':

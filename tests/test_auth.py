@@ -188,6 +188,104 @@ class AuthTests(unittest.TestCase):
             with app.session() as db:
                 db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
                 db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'sam'")
+    def _audit_import_row(self, *, event_id, operation_id, tenant_id, detail):
+        return {
+            'event_id': event_id,
+            'operation_id': operation_id,
+            'tenant_id': tenant_id,
+            'op': 'employee_import',
+            'actor_id': 'importer',
+            'entity_type': 'employee',
+            'entity_id': f'employee-{event_id}',
+            'effective_date': '2026-12-25',
+            'recorded_at': '2026-12-25T00:00:00+00:00',
+            'schema_version': '1',
+            'before_json': '',
+            'after_json': '{"name":"Imported Employee"}',
+            'detail': detail,
+        }
+
+    def _audit_import_csv(self, *rows):
+        output = io.StringIO(newline='')
+        writer = csv.DictWriter(output, fieldnames=app.AUDIT_CSV_COLUMNS, lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+        return output.getvalue()
+
+    def test_audit_import_accepts_rows_for_session_tenant(self):
+        with app.session() as db:
+            db.execute("UPDATE users SET tenant_id = 'tenant-a' WHERE username = 'pat'")
+        try:
+            cookie = self.as_('pat')
+            csv_payload = self._audit_import_csv(self._audit_import_row(
+                event_id='evt_import_tenant_a',
+                operation_id='op_import_tenant_a',
+                tenant_id='tenant-a',
+                detail='Imported employee audit event',
+            ))
+            status, _, response = call(
+                'POST', '/api/audit/import', csv_payload, cookie,
+                headers={'Content-Type': 'text/csv'}, include_headers=True,
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(response, {'imported': 1})
+            with app.session() as db:
+                event = db.execute(
+                    'SELECT tenant_id, entity_type, detail FROM audit_events WHERE event_id = ?',
+                    ('evt_import_tenant_a',),
+                ).fetchone()
+            self.assertEqual(
+                tuple(event), ('tenant-a', 'employee', 'Imported employee audit event'),
+            )
+        finally:
+            with app.session() as db:
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
+
+    def test_audit_import_rejects_cross_tenant_rows_atomically(self):
+        with app.session() as db:
+            db.execute("UPDATE users SET tenant_id = 'tenant-a' WHERE username = 'pat'")
+        try:
+            cookie = self.as_('pat')
+            csv_payload = self._audit_import_csv(
+                self._audit_import_row(
+                    event_id='evt_import_valid_before_mismatch',
+                    operation_id='op_import_valid_before_mismatch',
+                    tenant_id='tenant-a',
+                    detail='Must not be imported',
+                ),
+                self._audit_import_row(
+                    event_id='evt_import_tenant_b',
+                    operation_id='op_import_tenant_b',
+                    tenant_id='tenant-b',
+                    detail='Cross-tenant row',
+                ),
+            )
+            status, _, response = call(
+                'POST', '/api/audit/import', csv_payload, cookie,
+                headers={'Content-Type': 'text/csv'}, include_headers=True,
+            )
+            self.assertEqual(status, 400)
+            self.assertIn('tenant_id', response['error'])
+            with app.session() as db:
+                imported = db.execute(
+                    '''
+                    SELECT count(*) FROM audit_events
+                    WHERE event_id IN (?, ?)
+                    ''',
+                    ('evt_import_valid_before_mismatch', 'evt_import_tenant_b'),
+                ).fetchone()[0]
+                operations = db.execute(
+                    '''
+                    SELECT count(*) FROM applied_operations
+                    WHERE operation_id IN (?, ?)
+                    ''',
+                    ('op_import_valid_before_mismatch', 'op_import_tenant_b'),
+                ).fetchone()[0]
+            self.assertEqual(imported, 0)
+            self.assertEqual(operations, 0)
+        finally:
+            with app.session() as db:
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
     def test_requester_cannot_approve_own_but_another_user_can(self):
         admin, sam = self.as_('admin'), self.as_('sam')
         rid = call('POST', '/api/requests/create', self.REQ, admin)[2]['id']
@@ -201,6 +299,43 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(state["Jordan Sample"], "Ohio")
         self.assertTrue(db.execute("SELECT 1 FROM events WHERE action='request_approved'").fetchone())
         db.close()
+    def test_approved_move_shows_in_tenant_activity(self):
+        pat, sam = self.as_('pat'), self.as_('sam')
+        rid = call(
+            'POST',
+            '/api/requests/create',
+            {
+                'text': 'Taylor Test moved to Ohio effective 2026-04-01',
+                'requester': 'pat',
+            },
+            pat,
+        )[2]['id']
+        self.assertEqual(call('GET', '/api/activity', None, sam)[2], [])
+        self.assertEqual(
+            call(
+                'POST',
+                '/api/requests/decide',
+                {'id': rid, 'decision': 'approve'},
+                sam,
+            )[0],
+            200,
+        )
+        rows = call('GET', '/api/activity', None, sam)[2]
+        self.assertTrue(rows)
+        self.assertEqual(
+            (rows[0]['before'], rows[0]['after'], rows[0]['by']),
+            ('Indiana', 'Ohio', 'sam'),
+        )
+        with app.session() as db:
+            db.execute("UPDATE users SET tenant_id = 'tenant-other' WHERE username = 'sam'")
+        try:
+            other_tenant_session = self.as_('sam')
+            self.assertEqual(
+                call('GET', '/api/activity', None, other_tenant_session)[2], [],
+            )
+        finally:
+            with app.session() as db:
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'sam'")
     def test_history_exception_and_performance_pages_load(self):
         admin = self.as_('admin')
         for p in ('/api/hr/history', '/api/exceptions', '/api/exceptions/events', '/api/performance/records'):

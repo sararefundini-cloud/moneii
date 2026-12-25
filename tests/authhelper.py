@@ -4,7 +4,10 @@ def call(method, path, body=None, cookie=None, headers=None, include_headers=Fal
     h = {'Content-Type': 'application/json'}
     if cookie: h['Cookie'] = cookie
     h.update(headers or {})
-    c.request(method, path, None if body is None else json.dumps(body), h)
+    payload = body if isinstance(body, (str, bytes)) else (
+        None if body is None else json.dumps(body)
+    )
+    c.request(method, path, payload, h)
     r = c.getresponse(); raw = r.read()
     result = json.loads(raw) if raw[:1] in (b'{', b'[') else raw
     if include_headers:
