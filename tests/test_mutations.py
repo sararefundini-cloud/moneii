@@ -264,6 +264,165 @@ class MutationLayerTests(unittest.TestCase):
         self.assertEqual(event["effective_date"], "2026-06-01")
         self.assertEqual(json.loads(event["after_json"])["reason_code"], "end_of_contract")
 
+    def test_termination_blocked_by_scheduled_paternity_leave(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_conflict_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_leave_conflict", "legal_name": "Leave Conflict"},
+        }, role="admin")
+        schedule = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_schedule_paternity",
+            "op": "schedule_leave",
+            "actor_id": "admin",
+            "effective_from": "2026-03-01",
+            "payload": {
+                "person_id": "person_leave_conflict",
+                "leave_type": "paternity/parental",
+                "start_date": "2026-05-15",
+                "end_date": "2026-07-15",
+                "status": "scheduled",
+            },
+        }, role="admin")
+        self.assertEqual(schedule["status"], "applied")
+
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_conflict_term",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_leave_conflict",
+                "reason_code": "involuntary",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(
+            result["error"]["code"],
+            "scheduled_leave_conflict",
+        )
+        conflict = result["error"]["conflicts"][0]
+        self.assertEqual(conflict["leave_type"], "paternity/parental")
+        employment = self.db.execute(
+            "SELECT status FROM employments "
+            "WHERE tenant_id = 'tenant-a' AND person_id = 'person_leave_conflict' "
+            "AND effective_to IS NULL"
+        ).fetchone()
+        self.assertEqual(employment["status"], "active")
+        self.assertEqual(
+            audit_log.get_by_operation(
+                self.db, "tenant-a", "op_leave_conflict_term"
+            ),
+            [],
+        )
+
+    def test_termination_override_reason_is_logged_to_audit(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_override_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_leave_override", "legal_name": "Leave Override"},
+        }, role="admin")
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_override_schedule",
+            "op": "schedule_leave",
+            "actor_id": "admin",
+            "effective_from": "2026-03-01",
+            "payload": {
+                "person_id": "person_leave_override",
+                "leave_type": "parental",
+                "start_date": "2026-05-01",
+                "end_date": "2026-06-30",
+                "status": "active",
+            },
+        }, role="admin")
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_override_term",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-05-15",
+            "payload": {
+                "person_id": "person_leave_override",
+                "reason_code": "involuntary",
+                "leave_conflict_override": True,
+                "override_reason": "Approved exception after HR review",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        event = audit_log.get_by_operation(
+            self.db, "tenant-a", "op_leave_override_term"
+        )[0]
+        after = event["after"]
+        self.assertEqual(
+            after["leave_conflict_override"]["reason"],
+            "Approved exception after HR review",
+        )
+        self.assertIn(
+            "leave conflict overridden",
+            event["detail"].lower(),
+        )
+
+    def test_scheduled_leave_does_not_cross_tenant_boundary(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_isolation_hire_a",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_leave_tenant_a", "legal_name": "Tenant A Leave"},
+        }, role="admin")
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_leave_isolation_schedule",
+            "op": "schedule_leave",
+            "actor_id": "admin",
+            "effective_from": "2026-03-01",
+            "payload": {
+                "person_id": "person_leave_tenant_a",
+                "leave_type": "parental",
+                "start_date": "2026-05-01",
+                "end_date": "2026-07-01",
+                "status": "scheduled",
+            },
+        }, role="admin")
+        self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_leave_isolation_hire_b",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_leave_tenant_b", "legal_name": "Tenant B Leave"},
+        }, role="admin")
+        result = self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_leave_isolation_term_b",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_leave_tenant_b",
+                "reason_code": "involuntary",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(
+            audit_log.get_by_operation(
+                self.db, "tenant-a", "op_leave_isolation_term_b"
+            ),
+            [],
+        )
+
     def test_termination_cannot_cross_tenant_boundary(self):
         self._submit({
             "tenant_id": "tenant-a",

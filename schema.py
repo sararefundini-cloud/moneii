@@ -47,6 +47,7 @@ class EmploymentType(str, Enum):
 
 class MutationOp(str, Enum):
     HIRE_EMPLOYEE = "hire_employee"
+    SCHEDULE_LEAVE = "schedule_leave"
     TERMINATE_EMPLOYEE = "terminate_employee"
     REHIRE_EMPLOYEE = "rehire_employee"
     TRANSFER_POSITION = "transfer_position"

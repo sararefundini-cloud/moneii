@@ -126,6 +126,7 @@ def _resolve_dependency(cmd: MutationCommand) -> Optional[str]:
     p = cmd.payload
     if cmd.op in (
         MutationOp.TERMINATE_EMPLOYEE,
+        MutationOp.SCHEDULE_LEAVE,
         MutationOp.UPDATE_COMPENSATION,
         MutationOp.UPDATE_WORK_LOCATION,
         MutationOp.TRANSFER_POSITION,
@@ -229,6 +230,7 @@ def submit(
     # 4. Claim operation_id (UNIQUE constraint) + apply + audit
     #    Must happen in the same transaction so a failed mutation
     #    rolls back the claim and concurrent requests cannot both succeed.
+    db.execute("SAVEPOINT mutation_submit")
     try:
         audit_log.claim_operation(
             db,
@@ -239,6 +241,8 @@ def submit(
         )
     except sqlite3.IntegrityError:
         # Race: another request claimed the same operation_id first
+        db.execute("ROLLBACK TO mutation_submit")
+        db.execute("RELEASE mutation_submit")
         existing = audit_log.get_by_operation(
             db, cmd.tenant_id, cmd.operation_id
         )
@@ -251,9 +255,19 @@ def submit(
 
     try:
         result = mutations.apply_mutation(db, cmd)
+    except mutations.LeaveConflictError as e:
+        db.execute("ROLLBACK TO mutation_submit")
+        db.execute("RELEASE mutation_submit")
+        return {
+            "status": "rejected",
+            "operation_id": cmd.operation_id,
+            "error": e.conflict,
+        }
     except ValueError as e:
         # Mutation failed after claim — caller’s transaction must roll back
         # so the operation_id is not left claimed without a successful change.
+        db.execute("ROLLBACK TO mutation_submit")
+        db.execute("RELEASE mutation_submit")
         raise
 
     entity_type = "person"
@@ -264,7 +278,13 @@ def submit(
         entity_type=entity_type,
         entity_id=entity_id,
         after=result,
-        detail=f"{cmd.op.value} applied",
+        detail=(
+            f"{cmd.op.value} applied; leave conflict overridden: "
+            f"{result['leave_conflict_override']['reason']}"
+            if cmd.op == MutationOp.TERMINATE_EMPLOYEE
+            and result.get("leave_conflict_override")
+            else f"{cmd.op.value} applied"
+        ),
         effective_date=cmd.effective_from,
     )
 
@@ -273,6 +293,7 @@ def submit(
     if cmd.op == MutationOp.HIRE_EMPLOYEE and result.get("person_id"):
         flushed = _flush_pending(db, cmd.tenant_id, result["person_id"])
 
+    db.execute("RELEASE mutation_submit")
     return {
         "status": "applied",
         "operation_id": cmd.operation_id,

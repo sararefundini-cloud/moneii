@@ -133,6 +133,19 @@ CREATE TABLE IF NOT EXISTS benefit_enrollments (
     recorded_by     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS scheduled_leaves (
+    leave_id        TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
+    person_id       TEXT NOT NULL,
+    employment_id   TEXT,
+    leave_type      TEXT NOT NULL,
+    start_date      TEXT NOT NULL,
+    end_date        TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'scheduled',
+    recorded_at     TEXT NOT NULL,
+    recorded_by     TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_emp_person ON employments(person_id);
 CREATE INDEX IF NOT EXISTS idx_place_person ON placements(person_id);
 CREATE INDEX IF NOT EXISTS idx_comp_person ON compensations(person_id);
@@ -151,6 +164,7 @@ def setup(db: sqlite3.Connection) -> None:
         "compensations",
         "work_locations_v2",
         "benefit_enrollments",
+        "scheduled_leaves",
     ):
         columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         if "tenant_id" not in columns:
@@ -171,6 +185,7 @@ def setup(db: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_placements_tenant_person ON placements(tenant_id, person_id);
         CREATE INDEX IF NOT EXISTS idx_comp_tenant_person ON compensations(tenant_id, person_id);
         CREATE INDEX IF NOT EXISTS idx_locations_tenant_person ON work_locations_v2(tenant_id, person_id);
+        CREATE INDEX IF NOT EXISTS idx_leaves_tenant_person ON scheduled_leaves(tenant_id, person_id);
     """)
 
 
@@ -214,6 +229,21 @@ def _close_open_version(db: sqlite3.Connection, table: str, id_col: str, entity_
         """,
         (close_date, tenant_id, id_value),
     )
+
+
+class LeaveConflictError(ValueError):
+    """Structured terminal mutation conflict."""
+
+    def __init__(self, person_id: str, effective_date: str, conflicts: list[dict]):
+        self.conflict = {
+            "code": "scheduled_leave_conflict",
+            "person_id": person_id,
+            "effective_date": effective_date,
+            "conflicts": conflicts,
+        }
+        super().__init__(
+            "Termination conflicts with scheduled or active employee leave"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +374,61 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     return result
 
 
+def schedule_leave(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """Record tenant-scoped scheduled or active leave."""
+    p = cmd.payload
+    _require(p, "person_id", "leave_type", "start_date", "end_date")
+
+    person_id = p["person_id"]
+    leave_type = p["leave_type"].strip() if isinstance(p["leave_type"], str) else ""
+    if not leave_type or len(leave_type) > 100:
+        raise ValueError("leave_type must be 1-100 characters")
+
+    start = _parse_date(p["start_date"], "start_date")
+    end = _parse_date(p["end_date"], "end_date")
+    if not start or not end:
+        raise ValueError("leave dates are required")
+    if end < start:
+        raise ValueError("end_date must be on or after start_date")
+
+    status = p.get("status", "scheduled")
+    if status not in ("scheduled", "active", "upcoming"):
+        raise ValueError("leave status must be scheduled, active, or upcoming")
+
+    row = db.execute(
+        """
+        SELECT employment_id FROM employments
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (cmd.tenant_id, person_id),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"No open employment found for person_id={person_id}")
+
+    leave_id = p.get("leave_id") or new_id("leave_")
+    db.execute(
+        """
+        INSERT INTO scheduled_leaves(
+            leave_id, tenant_id, person_id, employment_id, leave_type,
+            start_date, end_date, status, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            leave_id, cmd.tenant_id, person_id, row["employment_id"], leave_type,
+            start, end, status, cmd.created_at, cmd.actor_id,
+        ),
+    )
+    return {
+        "person_id": person_id,
+        "leave_id": leave_id,
+        "leave_type": leave_type,
+        "start_date": start,
+        "end_date": end,
+        "status": status,
+    }
+
+
 def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     """
     Close the open employment version and record termination_date.
@@ -361,6 +446,32 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     effective = _parse_date(cmd.effective_from or p.get("termination_date"), "effective_from")
     if not effective:
         raise ValueError("terminate_employee requires effective_from or payload.termination_date")
+
+    override = p.get("leave_conflict_override") is True
+    override_reason = p.get("override_reason")
+    if override:
+        if not isinstance(override_reason, str) or not override_reason.strip():
+            raise ValueError(
+                "leave_conflict_override requires a non-empty override_reason"
+            )
+        override_reason = override_reason.strip()
+
+    conflicts = [
+        dict(row)
+        for row in db.execute(
+            """
+            SELECT leave_id, leave_type, start_date, end_date, status
+            FROM scheduled_leaves
+            WHERE tenant_id = ? AND person_id = ?
+              AND status IN ('scheduled', 'upcoming', 'active')
+              AND end_date >= ?
+            ORDER BY start_date, leave_id
+            """,
+            (cmd.tenant_id, person_id, effective),
+        ).fetchall()
+    ]
+    if conflicts and not override:
+        raise LeaveConflictError(person_id, effective, conflicts)
 
     # Find current open employment
     row = db.execute(
@@ -419,7 +530,7 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
             (effective, cmd.tenant_id, person_id),
         )
 
-    return {
+    result = {
         "person_id": person_id,
         "employment_id": new_emp_id,
         "previous_employment_id": employment_id,
@@ -427,6 +538,12 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "reason_code": reason_code,
         "status": PersonStatus.TERMINATED.value,
     }
+    if override:
+        result["leave_conflict_override"] = {
+            "reason": override_reason,
+            "conflicts": conflicts,
+        }
+    return result
 
 
 def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
@@ -643,6 +760,7 @@ def set_reports_to(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
 
 HANDLERS = {
     MutationOp.HIRE_EMPLOYEE: hire_employee,
+    MutationOp.SCHEDULE_LEAVE: schedule_leave,
     MutationOp.TERMINATE_EMPLOYEE: terminate_employee,
     MutationOp.UPDATE_COMPENSATION: update_compensation,
     MutationOp.UPDATE_WORK_LOCATION: update_work_location,
