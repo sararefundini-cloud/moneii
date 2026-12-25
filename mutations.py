@@ -34,6 +34,7 @@ from schema import (
 CANONICAL_DDL = """
 CREATE TABLE IF NOT EXISTS persons (
     person_id       TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
     legal_name      TEXT NOT NULL,
     preferred_name  TEXT,
     created_at      TEXT NOT NULL
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS persons (
 
 CREATE TABLE IF NOT EXISTS employments (
     employment_id     TEXT PRIMARY KEY,
+    tenant_id         TEXT NOT NULL DEFAULT 'demo-co',
     person_id         TEXT NOT NULL REFERENCES persons(person_id),
     status            TEXT NOT NULL,
     employment_type   TEXT NOT NULL DEFAULT 'full_time',
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS employments (
 
 CREATE TABLE IF NOT EXISTS positions (
     position_id   TEXT PRIMARY KEY,
+    tenant_id     TEXT NOT NULL DEFAULT 'demo-co',
     title         TEXT NOT NULL,
     job_code      TEXT,
     description   TEXT,
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS positions (
 
 CREATE TABLE IF NOT EXISTS org_units (
     org_unit_id         TEXT PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'demo-co',
     name                TEXT NOT NULL,
     parent_org_unit_id  TEXT,
     cost_center_code    TEXT,
@@ -71,6 +75,7 @@ CREATE TABLE IF NOT EXISTS org_units (
 
 CREATE TABLE IF NOT EXISTS placements (
     placement_id          TEXT PRIMARY KEY,
+    tenant_id             TEXT NOT NULL DEFAULT 'demo-co',
     employment_id         TEXT NOT NULL,
     person_id             TEXT NOT NULL,
     position_id           TEXT NOT NULL,
@@ -84,6 +89,7 @@ CREATE TABLE IF NOT EXISTS placements (
 
 CREATE TABLE IF NOT EXISTS compensations (
     compensation_id  TEXT PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'demo-co',
     employment_id    TEXT NOT NULL,
     person_id        TEXT NOT NULL,
     pay_type         TEXT NOT NULL,
@@ -98,6 +104,7 @@ CREATE TABLE IF NOT EXISTS compensations (
 
 CREATE TABLE IF NOT EXISTS work_locations_v2 (
     location_id     TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
     employment_id   TEXT NOT NULL,
     person_id       TEXT NOT NULL,
     state           TEXT NOT NULL,
@@ -111,6 +118,7 @@ CREATE TABLE IF NOT EXISTS work_locations_v2 (
 
 CREATE TABLE IF NOT EXISTS benefit_enrollments (
     enrollment_id   TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
     employment_id   TEXT NOT NULL,
     person_id       TEXT NOT NULL,
     plan_code       TEXT NOT NULL,
@@ -131,6 +139,29 @@ CREATE INDEX IF NOT EXISTS idx_loc_person ON work_locations_v2(person_id);
 
 def setup(db: sqlite3.Connection) -> None:
     db.executescript(CANONICAL_DDL)
+    for table in (
+        "persons",
+        "employments",
+        "positions",
+        "org_units",
+        "placements",
+        "compensations",
+        "work_locations_v2",
+        "benefit_enrollments",
+    ):
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "tenant_id" not in columns:
+            db.execute(
+                f"ALTER TABLE {table} "
+                "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'demo-co'"
+            )
+    db.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_persons_tenant_person ON persons(tenant_id, person_id);
+        CREATE INDEX IF NOT EXISTS idx_employments_tenant_person ON employments(tenant_id, person_id);
+        CREATE INDEX IF NOT EXISTS idx_placements_tenant_person ON placements(tenant_id, person_id);
+        CREATE INDEX IF NOT EXISTS idx_comp_tenant_person ON compensations(tenant_id, person_id);
+        CREATE INDEX IF NOT EXISTS idx_locations_tenant_person ON work_locations_v2(tenant_id, person_id);
+    """)
 
 
 # ---------------------------------------------------------------------------
@@ -153,15 +184,15 @@ def _parse_date(value: Optional[str], field_name: str = "date") -> Optional[str]
 
 
 def _close_open_version(db: sqlite3.Connection, table: str, id_col: str, entity_id: str,
-                        close_date: str, id_value: str) -> None:
+                        close_date: str, id_value: str, tenant_id: str) -> None:
     """Set effective_to on the currently open version of a record."""
     db.execute(
         f"""
         UPDATE {table}
         SET effective_to = ?
-        WHERE {id_col} = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND {id_col} = ? AND effective_to IS NULL
         """,
-        (close_date, id_value),
+        (close_date, tenant_id, id_value),
     )
 
 
@@ -185,12 +216,14 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     employment_id = new_id("emp_")
     manager_id = p.get("reports_to_person_id")
     if p.get("position_title") and manager_id is not None:
-        org_graph.validate_reports_to(db, person_id, manager_id, as_of=effective)
+        org_graph.validate_reports_to(
+            db, cmd.tenant_id, person_id, manager_id, as_of=effective
+        )
 
     # Person
     db.execute(
-        "INSERT INTO persons(person_id, legal_name, preferred_name, created_at) VALUES (?,?,?,?)",
-        (person_id, p["legal_name"].strip(), p.get("preferred_name"), cmd.created_at),
+        "INSERT INTO persons(person_id, tenant_id, legal_name, preferred_name, created_at) VALUES (?,?,?,?,?)",
+        (person_id, cmd.tenant_id, p["legal_name"].strip(), p.get("preferred_name"), cmd.created_at),
     )
 
     # Employment
@@ -203,13 +236,13 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     db.execute(
         """
         INSERT INTO employments(
-            employment_id, person_id, status, employment_type,
+            employment_id, tenant_id, person_id, status, employment_type,
             hire_date, termination_date, notes,
             effective_from, effective_to, recorded_at, recorded_by
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            employment_id, person_id, PersonStatus.ACTIVE.value, emp_type,
+            employment_id, cmd.tenant_id, person_id, PersonStatus.ACTIVE.value, emp_type,
             effective, None, p.get("notes"),
             effective, None, cmd.created_at, cmd.actor_id,
         ),
@@ -232,12 +265,12 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         db.execute(
             """
             INSERT INTO compensations(
-                compensation_id, employment_id, person_id, pay_type, rate,
+                compensation_id, tenant_id, employment_id, person_id, pay_type, rate,
                 currency, frequency, effective_from, effective_to, recorded_at, recorded_by
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                comp_id, employment_id, person_id, pay_type, str(p["rate"]),
+                comp_id, cmd.tenant_id, employment_id, person_id, pay_type, str(p["rate"]),
                 p.get("currency", "USD"), p.get("frequency", pay_type),
                 effective, None, cmd.created_at, cmd.actor_id,
             ),
@@ -251,12 +284,12 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         db.execute(
             """
             INSERT INTO work_locations_v2(
-                location_id, employment_id, person_id, state, country, city,
+                location_id, tenant_id, employment_id, person_id, state, country, city,
                 effective_from, effective_to, recorded_at, recorded_by
-            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                loc_id, employment_id, person_id, p["state"],
+                loc_id, cmd.tenant_id, employment_id, person_id, p["state"],
                 p.get("country", "US"), p.get("city"),
                 effective, None, cmd.created_at, cmd.actor_id,
             ),
@@ -268,19 +301,19 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     if p.get("position_title"):
         pos_id = new_id("pos_")
         db.execute(
-            "INSERT INTO positions(position_id, title, job_code, description, created_at) VALUES (?,?,?,?,?)",
-            (pos_id, p["position_title"], p.get("job_code"), p.get("description"), cmd.created_at),
+            "INSERT INTO positions(position_id, tenant_id, title, job_code, description, created_at) VALUES (?,?,?,?,?,?)",
+            (pos_id, cmd.tenant_id, p["position_title"], p.get("job_code"), p.get("description"), cmd.created_at),
         )
         place_id = new_id("place_")
         db.execute(
             """
             INSERT INTO placements(
-                placement_id, employment_id, person_id, position_id, org_unit_id,
+                placement_id, tenant_id, employment_id, person_id, position_id, org_unit_id,
                 reports_to_person_id, effective_from, effective_to, recorded_at, recorded_by
-            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                place_id, employment_id, person_id, pos_id, p.get("org_unit_id"),
+                place_id, cmd.tenant_id, employment_id, person_id, pos_id, p.get("org_unit_id"),
                 p.get("reports_to_person_id"), effective, None, cmd.created_at, cmd.actor_id,
             ),
         )
@@ -308,10 +341,10 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     row = db.execute(
         """
         SELECT employment_id, status FROM employments
-        WHERE person_id = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
         ORDER BY effective_from DESC LIMIT 1
         """,
-        (person_id,),
+        (cmd.tenant_id, person_id),
     ).fetchone()
     if not row:
         raise ValueError(f"No open employment found for person_id={person_id}")
@@ -321,24 +354,27 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     employment_id = row["employment_id"]
 
     # Close current version
-    _close_open_version(db, "employments", "employment_id", person_id, effective, employment_id)
+    _close_open_version(
+        db, "employments", "employment_id", person_id, effective,
+        employment_id, cmd.tenant_id,
+    )
 
     # Insert new terminated version
     new_emp_id = new_id("emp_")
     db.execute(
         """
         INSERT INTO employments(
-            employment_id, person_id, status, employment_type,
+            employment_id, tenant_id, person_id, status, employment_type,
             hire_date, termination_date, notes,
             effective_from, effective_to, recorded_at, recorded_by
         )
-        SELECT ?, person_id, ?, employment_type, hire_date, ?, ?,
+        SELECT ?, tenant_id, person_id, ?, employment_type, hire_date, ?, ?,
                ?, NULL, ?, ?
-        FROM employments WHERE employment_id = ?
+        FROM employments WHERE tenant_id = ? AND employment_id = ?
         """,
         (
             new_emp_id, PersonStatus.TERMINATED.value, effective, p.get("notes"),
-            effective, cmd.created_at, cmd.actor_id, employment_id,
+            effective, cmd.created_at, cmd.actor_id, cmd.tenant_id, employment_id,
         ),
     )
 
@@ -352,9 +388,9 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
             f"""
             UPDATE {table}
             SET effective_to = ?
-            WHERE person_id = ? AND effective_to IS NULL
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
             """,
-            (effective, person_id),
+            (effective, cmd.tenant_id, person_id),
         )
 
     return {
@@ -386,10 +422,10 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     emp = db.execute(
         """
         SELECT employment_id FROM employments
-        WHERE person_id = ? AND effective_to IS NULL AND status = ?
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL AND status = ?
         ORDER BY effective_from DESC LIMIT 1
         """,
-        (person_id, PersonStatus.ACTIVE.value),
+        (cmd.tenant_id, person_id, PersonStatus.ACTIVE.value),
     ).fetchone()
     if not emp:
         raise ValueError(f"No active employment for person_id={person_id}")
@@ -401,21 +437,21 @@ def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         """
         UPDATE compensations
         SET effective_to = ?
-        WHERE person_id = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
         """,
-        (effective, person_id),
+        (effective, cmd.tenant_id, person_id),
     )
 
     comp_id = new_id("comp_")
     db.execute(
         """
         INSERT INTO compensations(
-            compensation_id, employment_id, person_id, pay_type, rate,
+            compensation_id, tenant_id, employment_id, person_id, pay_type, rate,
             currency, frequency, effective_from, effective_to, recorded_at, recorded_by
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            comp_id, employment_id, person_id, pay_type, str(p["rate"]),
+            comp_id, cmd.tenant_id, employment_id, person_id, pay_type, str(p["rate"]),
             p.get("currency", "USD"), p.get("frequency", pay_type),
             effective, None, cmd.created_at, cmd.actor_id,
         ),
@@ -444,10 +480,10 @@ def update_work_location(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     emp = db.execute(
         """
         SELECT employment_id FROM employments
-        WHERE person_id = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
         ORDER BY effective_from DESC LIMIT 1
         """,
-        (person_id,),
+        (cmd.tenant_id, person_id),
     ).fetchone()
     if not emp:
         raise ValueError(f"No open employment for person_id={person_id}")
@@ -458,21 +494,21 @@ def update_work_location(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         """
         UPDATE work_locations_v2
         SET effective_to = ?
-        WHERE person_id = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
         """,
-        (effective, person_id),
+        (effective, cmd.tenant_id, person_id),
     )
 
     loc_id = new_id("loc_")
     db.execute(
         """
         INSERT INTO work_locations_v2(
-            location_id, employment_id, person_id, state, country, city,
+            location_id, tenant_id, employment_id, person_id, state, country, city,
             effective_from, effective_to, recorded_at, recorded_by
-        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            loc_id, employment_id, person_id, p["state"],
+            loc_id, cmd.tenant_id, employment_id, person_id, p["state"],
             p.get("country", "US"), p.get("city"),
             effective, None, cmd.created_at, cmd.actor_id,
         ),
@@ -500,33 +536,33 @@ def set_reports_to(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         """
         SELECT placement_id, employment_id, position_id, org_unit_id
         FROM placements
-        WHERE person_id = ? AND effective_to IS NULL
+        WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
         ORDER BY effective_from DESC LIMIT 1
         """,
-        (person_id,),
+        (cmd.tenant_id, person_id),
     ).fetchone()
     if not placement:
         raise ValueError(f"No open placement found for person_id={person_id}")
 
     manager_id = p.get("reports_to_person_id")
     org_graph.validate_reports_to(
-        db, person_id, manager_id, as_of=effective
+        db, cmd.tenant_id, person_id, manager_id, as_of=effective
     )
 
     db.execute(
-        "UPDATE placements SET effective_to = ? WHERE placement_id = ?",
-        (effective, placement["placement_id"]),
+        "UPDATE placements SET effective_to = ? WHERE tenant_id = ? AND placement_id = ?",
+        (effective, cmd.tenant_id, placement["placement_id"]),
     )
     placement_id = new_id("place_")
     db.execute(
         """
         INSERT INTO placements(
-            placement_id, employment_id, person_id, position_id, org_unit_id,
+            placement_id, tenant_id, employment_id, person_id, position_id, org_unit_id,
             reports_to_person_id, effective_from, effective_to, recorded_at, recorded_by
-        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            placement_id, placement["employment_id"], person_id,
+            placement_id, cmd.tenant_id, placement["employment_id"], person_id,
             placement["position_id"], placement["org_unit_id"], manager_id,
             effective, None, cmd.created_at, cmd.actor_id,
         ),

@@ -1,5 +1,6 @@
-import sqlite3, sys, tempfile, threading, unittest
+import ipaddress, sqlite3, sys, tempfile, threading, unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app, auth, workflow
 from http.server import ThreadingHTTPServer
@@ -31,6 +32,58 @@ class AuthTests(unittest.TestCase):
         self.assertIn('HttpOnly', cookie); self.assertIn('SameSite=Strict', cookie)
         stored = sqlite3.connect(app.DB).execute('SELECT pw FROM users').fetchall()
         self.assertTrue(all('$' in r[0] and self.creds['pat'] not in r[0] for r in stored))
+    def test_tls_headers_require_https_or_a_trusted_proxy(self):
+        headers = {'X-Forwarded-Proto': 'https'}
+        with patch.object(app, 'HTTPS_ENABLED', False), patch.object(app, 'TRUSTED_PROXIES', ()):
+            status, response_headers, _ = call(
+                'POST', '/api/login',
+                {'username': 'pat', 'password': self.creds['pat']},
+                headers=headers, include_headers=True,
+            )
+        self.assertEqual(status, 200)
+        self.assertNotIn('Secure', response_headers['Set-Cookie'])
+        self.assertNotIn('Strict-Transport-Security', response_headers)
+
+        with patch.object(app, 'HTTPS_ENABLED', False), patch.object(
+            app, 'TRUSTED_PROXIES', (ipaddress.ip_network('127.0.0.1/32'),)
+        ):
+            status, response_headers, _ = call(
+                'POST', '/api/login',
+                {'username': 'pat', 'password': self.creds['pat']},
+                headers=headers, include_headers=True,
+            )
+        self.assertEqual(status, 200)
+        self.assertIn('Secure', response_headers['Set-Cookie'])
+        self.assertEqual(
+            response_headers['Strict-Transport-Security'],
+            'max-age=31536000; includeSubDomains',
+        )
+
+    def test_existing_auth_tables_migrate_and_bind_session_tenant(self):
+        db = sqlite3.connect(':memory:')
+        db.row_factory = sqlite3.Row
+        db.executescript('''
+            CREATE TABLE users(username TEXT PRIMARY KEY, display TEXT NOT NULL,
+                               role TEXT NOT NULL, pw TEXT NOT NULL);
+            CREATE TABLE sessions(token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
+                                  expires REAL NOT NULL);
+        ''')
+        token = 'legacy-session-token'
+        db.execute(
+            'INSERT INTO users VALUES(?,?,?,?)',
+            ('legacy', 'Legacy User', 'admin', auth.hash_pw('password')),
+        )
+        db.execute(
+            'INSERT INTO sessions VALUES(?,?,?)',
+            (auth._sha(token), 'legacy', 9999999999),
+        )
+
+        auth.setup(db)
+
+        self.assertEqual(auth.user_for(db, token)['tenant_id'], 'demo-co')
+        db.execute("UPDATE users SET tenant_id = 'tenant-other' WHERE username = 'legacy'")
+        self.assertIsNone(auth.user_for(db, token))
+        db.close()
     def test_roles_enforced(self):
         self.assertEqual(call('POST', '/api/requests/decide', {'id': 1, 'decision': 'approve'}, self.as_('pat'))[0], 403)
         self.assertEqual(call('POST', '/api/requests/create', self.REQ, self.as_('sam'))[0], 403)
@@ -39,6 +92,52 @@ class AuthTests(unittest.TestCase):
         call('POST', '/api/requests/create', {**self.REQ, 'requester': 'somebody-else'}, pat)
         reqs = call('GET', '/api/requests', None, pat)[2]['requests']
         self.assertEqual(reqs[0]['requester'], 'pat')
+    def test_canonical_mutation_tenant_comes_from_session(self):
+        with app.session() as db:
+            db.execute("UPDATE users SET tenant_id = 'tenant-pat' WHERE username = 'pat'")
+        try:
+            status, cookie, user = call(
+                'POST', '/api/login',
+                {'username': 'pat', 'password': self.creds['pat']},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(user['tenant_id'], 'tenant-pat')
+
+            operation_id = 'op_session_tenant_test'
+            status, _, outcome = call('POST', '/api/mutations', {
+                'operation_id': operation_id,
+                'op': 'hire_employee',
+                'actor_id': 'forged-actor',
+                'tenant_id': 'forged-tenant',
+                'effective_from': '2026-01-01',
+                'payload': {
+                    'person_id': 'person_session_tenant_test',
+                    'legal_name': 'Session Tenant',
+                },
+            }, cookie.split(';')[0])
+            self.assertEqual(status, 200)
+            self.assertEqual(outcome['status'], 'applied')
+
+            with app.session() as db:
+                person = db.execute(
+                    "SELECT tenant_id FROM persons WHERE person_id = ?",
+                    ('person_session_tenant_test',),
+                ).fetchone()
+                event = db.execute(
+                    "SELECT tenant_id, actor_id FROM audit_events WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+            self.assertEqual(person['tenant_id'], 'tenant-pat')
+            self.assertEqual(event['tenant_id'], 'tenant-pat')
+            self.assertEqual(event['actor_id'], 'pat')
+
+            other_tenant_events = call(
+                'GET', '/api/mutations/audit', None, self.as_('sam')
+            )[2]
+            self.assertFalse(any(row['operation_id'] == operation_id for row in other_tenant_events))
+        finally:
+            with app.session() as db:
+                db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'pat'")
     def test_requester_cannot_approve_own_but_another_user_can(self):
         admin, sam = self.as_('admin'), self.as_('sam')
         rid = call('POST', '/api/requests/create', self.REQ, admin)[2]['id']
@@ -66,6 +165,10 @@ class AuthTests(unittest.TestCase):
     def test_logout_invalidates_session(self):
         c = self.as_('pat'); self.assertEqual(call('GET', '/api/me', None, c)[0], 200)
         call('POST', '/api/logout', {}, c); self.assertEqual(call('GET', '/api/me', None, c)[0], 401)
+    def test_logout_without_session_is_safe(self):
+        status, cookie, _ = call('POST', '/api/logout', {})
+        self.assertEqual(status, 200)
+        self.assertIn('Max-Age=0', cookie)
     def test_lockout_after_repeated_failures(self):
         for _ in range(5): call('POST', '/api/login', {'username': 'sam', 'password': 'bad'})
         self.assertEqual(call('POST', '/api/login', {'username': 'sam', 'password': self.creds['sam']})[0], 429)

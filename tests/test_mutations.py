@@ -40,6 +40,10 @@ class MutationLayerTests(unittest.TestCase):
     def setUp(self):
         self.db = _fresh_db()
 
+    def _submit(self, raw, *, role="hr_staff"):
+        command = {"tenant_id": "demo-co", **raw}
+        return command_queue.submit(self.db, command, role=role)
+
     def tearDown(self):
         self.db.close()
 
@@ -48,6 +52,42 @@ class MutationLayerTests(unittest.TestCase):
         db.row_factory = sqlite3.Row
         self.addCleanup(db.close)
         db.executescript("""
+            CREATE TABLE persons (
+                person_id TEXT PRIMARY KEY,
+                legal_name TEXT NOT NULL,
+                preferred_name TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO persons VALUES ('person_legacy', 'Legacy', NULL, '2026-01-01');
+            CREATE TABLE applied_operations (
+                operation_id TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL,
+                op TEXT NOT NULL,
+                actor_id TEXT NOT NULL
+            );
+            INSERT INTO applied_operations VALUES (
+                'op_legacy_audit', '2026-01-01', 'hire_employee', 'admin'
+            );
+            CREATE TABLE audit_events (
+                event_id TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                effective_date TEXT,
+                recorded_at TEXT NOT NULL,
+                schema_version TEXT NOT NULL,
+                before_json TEXT,
+                after_json TEXT,
+                detail TEXT,
+                FOREIGN KEY (operation_id) REFERENCES applied_operations(operation_id)
+            );
+            INSERT INTO audit_events VALUES (
+                'evt_legacy', 'op_legacy_audit', 'hire_employee', 'admin',
+                'person', 'person_legacy', '2026-01-01', '2026-01-01',
+                '1.0', NULL, NULL, 'legacy event'
+            );
             CREATE TABLE pending_commands (
                 operation_id TEXT PRIMARY KEY,
                 op TEXT NOT NULL,
@@ -67,10 +107,27 @@ class MutationLayerTests(unittest.TestCase):
         command_queue.setup(db)
 
         pending = db.execute(
-            "SELECT actor_role FROM pending_commands WHERE operation_id = ?",
+            "SELECT actor_role, tenant_id FROM pending_commands WHERE operation_id = ?",
             ("op_legacy_pending",),
         ).fetchone()
         self.assertEqual(pending["actor_role"], "hr_staff")
+        self.assertEqual(pending["tenant_id"], "demo-co")
+        self.assertEqual(
+            db.execute(
+                "SELECT tenant_id FROM persons WHERE person_id = 'person_legacy'"
+            ).fetchone()["tenant_id"],
+            "demo-co",
+        )
+        self.assertEqual(
+            db.execute(
+                "SELECT tenant_id FROM applied_operations WHERE operation_id = 'op_legacy_audit'"
+            ).fetchone()["tenant_id"],
+            "demo-co",
+        )
+        self.assertEqual(
+            audit_log.list_events(db, tenant_id="demo-co")[0]["detail"],
+            "legacy event",
+        )
 
     # ------------------------------------------------------------------
     # 1. Out-of-order lifecycle
@@ -87,21 +144,21 @@ class MutationLayerTests(unittest.TestCase):
             "effective_from": "2026-06-01",
             "payload": {"person_id": person_id, "notes": "early term"},
         }
-        term = command_queue.submit(self.db, term_command, role="admin")
+        term = self._submit(term_command, role="admin")
         self.assertEqual(term["status"], "pending")
-        pending = command_queue.list_pending(self.db)
+        pending = command_queue.list_pending(self.db, "demo-co")
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["actor_role"], "admin")
 
-        duplicate = command_queue.submit(self.db, term_command, role="admin")
+        duplicate = self._submit(term_command, role="admin")
         self.assertEqual(duplicate["status"], "duplicate")
-        self.assertEqual(len(command_queue.list_pending(self.db)), 1)
+        self.assertEqual(len(command_queue.list_pending(self.db, "demo-co")), 1)
 
         # Hire the person — should flush the pending terminate
         with patch.object(
             command_queue, "_check_rbac", wraps=command_queue._check_rbac
         ) as check_rbac:
-            hire = command_queue.submit(self.db, {
+            hire = self._submit({
                 "operation_id": "op_hire_1",
                 "op": "hire_employee",
                 "actor_id": "admin",
@@ -122,7 +179,7 @@ class MutationLayerTests(unittest.TestCase):
         self.assertTrue(any(f.get("status") == "applied" for f in hire.get("flushed", [])))
 
         # Pending queue should be empty
-        self.assertEqual(len(command_queue.list_pending(self.db)), 0)
+        self.assertEqual(len(command_queue.list_pending(self.db, "demo-co")), 0)
 
         # Person should now be terminated
         emp = self.db.execute(
@@ -132,13 +189,43 @@ class MutationLayerTests(unittest.TestCase):
         self.assertIsNotNone(emp)
         self.assertEqual(emp["status"], "terminated")
 
+    def test_canonical_mutations_are_tenant_scoped(self):
+        hired = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_tenant_a_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_tenant_a", "legal_name": "Tenant A"},
+        }, role="admin")
+        self.assertEqual(hired["status"], "applied")
+        self.assertFalse(command_queue._person_exists(
+            self.db, "tenant-b", "person_tenant_a"
+        ))
+
+        cross_tenant = self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_tenant_b_update",
+            "op": "update_work_location",
+            "actor_id": "admin",
+            "effective_from": "2026-03-01",
+            "payload": {"person_id": "person_tenant_a", "state": "Ohio"},
+        }, role="admin")
+        self.assertEqual(cross_tenant["status"], "pending")
+        self.assertEqual(command_queue.list_pending(self.db, "tenant-a"), [])
+        pending_b = command_queue.list_pending(self.db, "tenant-b")
+        self.assertEqual([row["tenant_id"] for row in pending_b], ["tenant-b"])
+        self.assertEqual(
+            audit_log.list_events(self.db, tenant_id="tenant-b"), []
+        )
+
     # ------------------------------------------------------------------
     # 2. Idempotency
     # ------------------------------------------------------------------
     def test_idempotent_update_compensation(self):
         """Replaying the exact same operation_id only applies once."""
         # Hire first
-        hire = command_queue.submit(self.db, {
+        hire = self._submit({
             "operation_id": "op_hire_idem",
             "op": "hire_employee",
             "actor_id": "admin",
@@ -164,10 +251,10 @@ class MutationLayerTests(unittest.TestCase):
             },
         }
 
-        first = command_queue.submit(self.db, payload, role="admin")
+        first = self._submit(payload, role="admin")
         self.assertEqual(first["status"], "applied")
 
-        second = command_queue.submit(self.db, payload, role="admin")
+        second = self._submit(payload, role="admin")
         self.assertEqual(second["status"], "duplicate")
 
         # Only one open compensation version at the new rate
@@ -179,7 +266,7 @@ class MutationLayerTests(unittest.TestCase):
         self.assertEqual(rows[0]["rate"], "30.00")
 
         # Only one audit event for that operation_id
-        events = audit_log.get_by_operation(self.db, "op_raise_once")
+        events = audit_log.get_by_operation(self.db, "demo-co", "op_raise_once")
         self.assertEqual(len(events), 1)
 
     # ------------------------------------------------------------------
@@ -187,7 +274,7 @@ class MutationLayerTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_effective_dated_historical_query(self):
         """Querying before and after a mid-period change returns different rates."""
-        hire = command_queue.submit(self.db, {
+        hire = self._submit({
             "operation_id": "op_hire_hist",
             "op": "hire_employee",
             "actor_id": "admin",
@@ -200,7 +287,7 @@ class MutationLayerTests(unittest.TestCase):
         }, role="admin")
         person_id = hire["result"]["person_id"]
 
-        command_queue.submit(self.db, {
+        self._submit({
             "operation_id": "op_raise_hist",
             "op": "update_compensation",
             "actor_id": "admin",
@@ -240,7 +327,7 @@ class MutationLayerTests(unittest.TestCase):
     def test_org_cycle_rejection(self):
         """A → B and B → A is rejected."""
         # Create two people with placements
-        a = command_queue.submit(self.db, {
+        a = self._submit({
             "operation_id": "op_hire_a",
             "op": "hire_employee",
             "actor_id": "admin",
@@ -251,7 +338,7 @@ class MutationLayerTests(unittest.TestCase):
                 "rate": "40.00",
             },
         }, role="admin")
-        b = command_queue.submit(self.db, {
+        b = self._submit({
             "operation_id": "op_hire_b",
             "op": "hire_employee",
             "actor_id": "admin",
@@ -269,19 +356,19 @@ class MutationLayerTests(unittest.TestCase):
         self.db.execute(
             """
             UPDATE placements SET reports_to_person_id = ?
-            WHERE person_id = ? AND effective_to IS NULL
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
             """,
-            (pid_b, pid_a),
+            (pid_b, "demo-co", pid_a),
         )
 
         # Now B reports to A would cycle
         with self.assertRaises(ValueError) as ctx:
-            org_graph.validate_reports_to(self.db, pid_b, pid_a)
+            org_graph.validate_reports_to(self.db, "demo-co", pid_b, pid_a)
         self.assertIn("cycle", str(ctx.exception).lower())
 
         # Self-report also rejected
         with self.assertRaises(ValueError):
-            org_graph.validate_reports_to(self.db, pid_a, pid_a)
+            org_graph.validate_reports_to(self.db, "demo-co", pid_a, pid_a)
 
     def test_set_reports_to_rejects_manager_cycle(self):
         hires = []
@@ -289,7 +376,7 @@ class MutationLayerTests(unittest.TestCase):
             ("op_hire_cycle_a", "Cycle A"),
             ("op_hire_cycle_b", "Cycle B"),
         ]:
-            hires.append(command_queue.submit(self.db, {
+            hires.append(self._submit({
                 "operation_id": operation_id,
                 "op": "hire_employee",
                 "actor_id": "admin",
@@ -299,7 +386,7 @@ class MutationLayerTests(unittest.TestCase):
 
         person_a = hires[0]["result"]["person_id"]
         person_b = hires[1]["result"]["person_id"]
-        first_line = command_queue.submit(self.db, {
+        first_line = self._submit({
             "operation_id": "op_reports_a_to_b",
             "op": "set_reports_to",
             "actor_id": "admin",
@@ -315,6 +402,7 @@ class MutationLayerTests(unittest.TestCase):
             "operation_id": "op_reports_b_to_a",
             "op": "set_reports_to",
             "actor_id": "admin",
+            "tenant_id": "demo-co",
             "effective_from": "2026-02-01",
             "payload": {
                 "person_id": person_b,
@@ -333,7 +421,7 @@ class MutationLayerTests(unittest.TestCase):
         before_ops = self.db.execute("SELECT count(*) FROM applied_operations").fetchone()[0]
 
         # Missing op
-        r1 = command_queue.submit(self.db, {
+        r1 = self._submit({
             "operation_id": "op_bad_1",
             "actor_id": "admin",
             "payload": {},
@@ -341,7 +429,7 @@ class MutationLayerTests(unittest.TestCase):
         self.assertEqual(r1["status"], "rejected")
 
         # Unknown op
-        r2 = command_queue.submit(self.db, {
+        r2 = self._submit({
             "operation_id": "op_bad_2",
             "op": "delete_everything",
             "actor_id": "admin",
@@ -349,8 +437,18 @@ class MutationLayerTests(unittest.TestCase):
         }, role="admin")
         self.assertEqual(r2["status"], "rejected")
 
+        missing_tenant = command_queue.submit(self.db, {
+            "operation_id": "op_bad_tenant",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"legal_name": "No Tenant"},
+        }, role="admin")
+        self.assertEqual(missing_tenant["status"], "rejected")
+        self.assertIn("tenant_id", missing_tenant["error"])
+
         # Unauthorized role
-        r3 = command_queue.submit(self.db, {
+        r3 = self._submit({
             "operation_id": "op_bad_3",
             "op": "hire_employee",
             "actor_id": "someone",
@@ -361,7 +459,7 @@ class MutationLayerTests(unittest.TestCase):
         self.assertIn("not allowed", r3["error"].lower())
 
         # Terminate non-existent person → pending (not corruption)
-        r4 = command_queue.submit(self.db, {
+        r4 = self._submit({
             "operation_id": "op_bad_4",
             "op": "terminate_employee",
             "actor_id": "admin",
@@ -380,7 +478,7 @@ class MutationLayerTests(unittest.TestCase):
     # Bonus: append-only enforcement
     # ------------------------------------------------------------------
     def test_audit_log_rejects_update_and_delete(self):
-        hire = command_queue.submit(self.db, {
+        hire = self._submit({
             "operation_id": "op_audit_protect",
             "op": "hire_employee",
             "actor_id": "admin",
@@ -402,7 +500,7 @@ class MutationLayerTests(unittest.TestCase):
     # Bonus: reconciliation runs cleanly on empty / simple data
     # ------------------------------------------------------------------
     def test_reconciliation_runs(self):
-        report = reconciliation.run_reconciliation(self.db)
+        report = reconciliation.run_reconciliation(self.db, "demo-co")
         self.assertIn("summary", report)
         self.assertIn("total_issues", report["summary"])
 

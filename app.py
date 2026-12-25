@@ -1,5 +1,5 @@
 """Local-only demonstration server. Not production-safe or an actual payroll service."""
-import csv, json, sqlite3, os, logging
+import csv, ipaddress, json, sqlite3, os, logging
 from contextlib import contextmanager
 import benefits, workflow, auth, hr_core, job_descriptions, performance, compensation_sources
 import command_queue, audit_log, reconciliation
@@ -38,6 +38,22 @@ CAN = {'/api/requests/create': HR, '/api/requests/task': HR | APPR, '/api/reques
        '/api/mutations': HR}
 ALLOWED_HOSTS = {'127.0.0.1:8765', 'localhost:8765'}
 ALLOWED_ORIGINS = {'http://127.0.0.1:8765', 'http://localhost:8765'}
+def _configured_values(name, default):
+    raw = os.environ.get(name)
+    return set(default if raw is None else (value.strip() for value in raw.split(',') if value.strip()))
+
+
+ALLOWED_HOSTS = _configured_values('MONEII_ALLOWED_HOSTS', ALLOWED_HOSTS)
+ALLOWED_ORIGINS = _configured_values('MONEII_ALLOWED_ORIGINS', ALLOWED_ORIGINS)
+HTTPS_ENABLED = os.environ.get('MONEII_HTTPS', '0') == '1'
+try:
+    TRUSTED_PROXIES = tuple(
+        ipaddress.ip_network(value.strip(), strict=False)
+        for value in os.environ.get('MONEII_TRUSTED_PROXIES', '').split(',')
+        if value.strip()
+    )
+except ValueError as exc:
+    raise RuntimeError('MONEII_TRUSTED_PROXIES must contain valid IP addresses or CIDRs') from exc
 
 
 def init_db():
@@ -121,6 +137,17 @@ def audit(db, action, entity, detail):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def is_https_request(self):
+        if HTTPS_ENABLED:
+            return True
+        try:
+            peer = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        if not any(peer in proxy for proxy in TRUSTED_PROXIES):
+            return False
+        return self.headers.get('X-Forwarded-Proto', '').strip().lower() == 'https'
+
     def current_user(self, db):
         c = SimpleCookie(self.headers.get('Cookie', ''))
         return auth.user_for(db, c['session'].value) if 'session' in c else None
@@ -144,6 +171,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(raw)))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
+        if self.is_https_request():
+            self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
         for k,v in (headers or {}).items(): self.send_header(k,v)
         self.end_headers(); self.wfile.write(raw)
 
@@ -212,11 +241,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/events':
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 200')])
                 if path=='/api/mutations/audit':
-                    return self.respond(200, audit_log.list_events(db, limit=200))
+                    return self.respond(200, audit_log.list_events(db, tenant_id=user['tenant_id'], limit=200))
                 if path=='/api/mutations/pending':
-                    return self.respond(200, command_queue.list_pending(db))
+                    return self.respond(200, command_queue.list_pending(db, user['tenant_id']))
                 if path=='/api/mutations/reconcile':
-                    return self.respond(200, reconciliation.run_reconciliation(db))
+                    return self.respond(200, reconciliation.run_reconciliation(db, user['tenant_id']))
             return self.respond(404,{'error':'Not found'})
         if path not in ('/index.html','/app.js','/style.css'):
             return self.respond(404,{'error':'Not found'})
@@ -226,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type',{'html':'text/html','js':'text/javascript','css':'text/css'}[p.suffix[1:]]+'; charset=utf-8')
         self.send_header('Content-Length',str(len(content)))
         self.send_header('X-Content-Type-Options','nosniff')
+        if self.is_https_request():
+            self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
         self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers(); self.wfile.write(content)
 
@@ -237,12 +268,18 @@ class Handler(BaseHTTPRequestHandler):
             with session() as db:
                 if path=='/api/login':
                     tok,u=auth.login(db,data.get('username'),data.get('password'))
-                    return self.respond(200,u,{'Set-Cookie':f'session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={auth.TTL}'})
+                    cookie=f'session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={auth.TTL}'
+                    if self.is_https_request(): cookie += '; Secure'
+                    return self.respond(200,u,{'Set-Cookie':cookie})
+                if path=='/api/logout':
+                    c=SimpleCookie(self.headers.get('Cookie',''))
+                    if 'session' in c:
+                        auth.logout(db,c['session'].value)
+                    cookie='session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'
+                    if self.is_https_request(): cookie += '; Secure'
+                    return self.respond(200,{'ok':True},{'Set-Cookie':cookie})
                 user=self.current_user(db)
                 if user is None: return self.respond(401,{'error':'Sign in required'})
-                if path=='/api/logout':
-                    auth.logout(db,SimpleCookie(self.headers.get('Cookie',''))['session'].value)
-                    return self.respond(200,{'ok':True},{'Set-Cookie':'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
                 if path in CAN and user['role'] not in CAN[path]: return self.respond(403,{'error':'Your role cannot do this'})
                 data.update({'requester':user['username'],'approver':user['username'],'reviewer':user['username']})  # identity from the session, never the client
                 actor=user['username']
@@ -299,9 +336,10 @@ class Handler(BaseHTTPRequestHandler):
                     audit(db,'payroll_simulation',str(cur.lastrowid),'Simulated only; '+calc['status'])
                     return self.respond(200,{'id':cur.lastrowid,**calc})
                 if path=='/api/mutations':
-                    # Force actor_id from session; never trust client identity
-                    data['actor_id'] = user['username']
-                    outcome = command_queue.submit(db, data, role=user['role'])
+                    outcome = command_queue.submit_canonical(
+                        db, data, actor_id=user['username'],
+                        tenant_id=user['tenant_id'], role=user['role'],
+                    )
                     status_code = {'applied': 200, 'pending': 202, 'duplicate': 200, 'rejected': 400}.get(outcome.get('status'), 400)
                     return self.respond(status_code, outcome)
             return self.respond(404,{'error':'Not found'})

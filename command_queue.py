@@ -39,6 +39,7 @@ from schema import (
 PENDING_DDL = """
 CREATE TABLE IF NOT EXISTS pending_commands (
     operation_id    TEXT PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
     op              TEXT NOT NULL,
     actor_id        TEXT NOT NULL,
     actor_role      TEXT NOT NULL,
@@ -64,6 +65,15 @@ def setup(db: sqlite3.Connection) -> None:
             "ALTER TABLE pending_commands "
             "ADD COLUMN actor_role TEXT NOT NULL DEFAULT 'hr_staff'"
         )
+    if "tenant_id" not in pending_columns:
+        db.execute(
+            "ALTER TABLE pending_commands "
+            "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'demo-co'"
+        )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pending_tenant_dependency "
+        "ON pending_commands(tenant_id, depends_on)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -99,9 +109,12 @@ def _check_rbac(cmd: MutationCommand, role: str) -> None:
 # Dependency helpers
 # ---------------------------------------------------------------------------
 
-def _person_exists(db: sqlite3.Connection, person_id: str) -> bool:
+def _person_exists(
+    db: sqlite3.Connection, tenant_id: str, person_id: str
+) -> bool:
     row = db.execute(
-        "SELECT 1 FROM persons WHERE person_id = ? LIMIT 1", (person_id,)
+        "SELECT 1 FROM persons WHERE tenant_id = ? AND person_id = ? LIMIT 1",
+        (tenant_id, person_id),
     ).fetchone()
     return row is not None
 
@@ -155,8 +168,10 @@ def submit(
         }
 
     # 1. Fast-path idempotency check (optimistic)
-    if audit_log.already_applied(db, cmd.operation_id):
-        existing = audit_log.get_by_operation(db, cmd.operation_id)
+    if audit_log.already_applied(db, cmd.tenant_id, cmd.operation_id):
+        existing = audit_log.get_by_operation(
+            db, cmd.tenant_id, cmd.operation_id
+        )
         return {
             "status": "duplicate",
             "operation_id": cmd.operation_id,
@@ -176,17 +191,18 @@ def submit(
 
     # 3. Dependency check → buffer if needed
     depends_on = _resolve_dependency(cmd)
-    if depends_on and not _person_exists(db, depends_on):
+    if depends_on and not _person_exists(db, cmd.tenant_id, depends_on):
         try:
             db.execute(
                 """
                 INSERT INTO pending_commands(
-                    operation_id, op, actor_id, actor_role, payload_json,
+                    operation_id, tenant_id, op, actor_id, actor_role, payload_json,
                     effective_from, created_at, depends_on, reason
-                ) VALUES (?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     cmd.operation_id,
+                    cmd.tenant_id,
                     cmd.op.value,
                     cmd.actor_id,
                     role,
@@ -217,12 +233,15 @@ def submit(
         audit_log.claim_operation(
             db,
             operation_id=cmd.operation_id,
+            tenant_id=cmd.tenant_id,
             op=cmd.op.value,
             actor_id=cmd.actor_id,
         )
     except sqlite3.IntegrityError:
         # Race: another request claimed the same operation_id first
-        existing = audit_log.get_by_operation(db, cmd.operation_id)
+        existing = audit_log.get_by_operation(
+            db, cmd.tenant_id, cmd.operation_id
+        )
         return {
             "status": "duplicate",
             "operation_id": cmd.operation_id,
@@ -252,7 +271,7 @@ def submit(
     # 5. Flush any pending commands unblocked by this hire
     flushed = []
     if cmd.op == MutationOp.HIRE_EMPLOYEE and result.get("person_id"):
-        flushed = _flush_pending(db, result["person_id"])
+        flushed = _flush_pending(db, cmd.tenant_id, result["person_id"])
 
     return {
         "status": "applied",
@@ -263,22 +282,39 @@ def submit(
     }
 
 
+def submit_canonical(
+    db: sqlite3.Connection,
+    raw: dict,
+    *,
+    actor_id: str,
+    tenant_id: str,
+    role: str,
+) -> dict:
+    """Submit a canonical command using identity and tenant from the session."""
+    command = dict(raw)
+    command["actor_id"] = actor_id
+    command["tenant_id"] = tenant_id
+    return submit(db, command, role=role)
+
+
 def _flush_pending(
     db: sqlite3.Connection,
+    tenant_id: str,
     person_id: str,
 ) -> list[dict]:
     """
     Re-submit any buffered commands that were waiting on this person_id.
     """
     rows = db.execute(
-        "SELECT * FROM pending_commands WHERE depends_on = ?",
-        (person_id,),
+        "SELECT * FROM pending_commands WHERE tenant_id = ? AND depends_on = ?",
+        (tenant_id, person_id),
     ).fetchall()
 
     results = []
     for row in rows:
         raw = {
             "operation_id": row["operation_id"],
+            "tenant_id": row["tenant_id"],
             "op": row["op"],
             "actor_id": row["actor_id"],
             "payload": json.loads(row["payload_json"]),
@@ -286,8 +322,8 @@ def _flush_pending(
         }
         # Remove from pending first so a failure does not loop forever
         db.execute(
-            "DELETE FROM pending_commands WHERE operation_id = ?",
-            (row["operation_id"],),
+            "DELETE FROM pending_commands WHERE tenant_id = ? AND operation_id = ?",
+            (row["tenant_id"], row["operation_id"]),
         )
         outcome = submit(db, raw, role=row["actor_role"])
         results.append(outcome)
@@ -299,8 +335,9 @@ def _flush_pending(
 # Convenience read helpers
 # ---------------------------------------------------------------------------
 
-def list_pending(db: sqlite3.Connection) -> list[dict]:
+def list_pending(db: sqlite3.Connection, tenant_id: str) -> list[dict]:
     rows = db.execute(
-        "SELECT * FROM pending_commands ORDER BY created_at"
+        "SELECT * FROM pending_commands WHERE tenant_id = ? ORDER BY created_at",
+        (tenant_id,),
     ).fetchall()
     return [dict(r) for r in rows]

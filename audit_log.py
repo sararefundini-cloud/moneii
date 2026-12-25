@@ -28,6 +28,7 @@ DDL = """
 -- Dedicated uniqueness table for operation_id (idempotency key)
 CREATE TABLE IF NOT EXISTS applied_operations (
     operation_id  TEXT PRIMARY KEY,          -- UNIQUE by primary key
+    tenant_id     TEXT NOT NULL DEFAULT 'demo-co',
     applied_at    TEXT NOT NULL,
     op            TEXT NOT NULL,
     actor_id      TEXT NOT NULL
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS applied_operations (
 CREATE TABLE IF NOT EXISTS audit_events (
     event_id        TEXT PRIMARY KEY,
     operation_id    TEXT NOT NULL,
+    tenant_id       TEXT NOT NULL DEFAULT 'demo-co',
     op              TEXT NOT NULL,
     actor_id        TEXT NOT NULL,
     entity_type     TEXT NOT NULL,
@@ -85,21 +87,38 @@ END;
 def setup(db: sqlite3.Connection) -> None:
     """Create tables, indexes, and append-only triggers."""
     db.executescript(DDL)
+    for table in ("applied_operations", "audit_events"):
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "tenant_id" not in columns:
+            db.execute(
+                f"ALTER TABLE {table} "
+                "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'demo-co'"
+            )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_tenant_operation "
+        "ON audit_events(tenant_id, operation_id)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_tenant_recorded "
+        "ON audit_events(tenant_id, recorded_at)"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Idempotency
 # ---------------------------------------------------------------------------
 
-def already_applied(db: sqlite3.Connection, operation_id: str) -> bool:
+def already_applied(
+    db: sqlite3.Connection, tenant_id: str, operation_id: str
+) -> bool:
     """
     True if this operation_id has already been recorded.
     Uses the UNIQUE primary key table so the check is race-safe
     when combined with the INSERT in the same transaction.
     """
     row = db.execute(
-        "SELECT 1 FROM applied_operations WHERE operation_id = ? LIMIT 1",
-        (operation_id,),
+        "SELECT 1 FROM applied_operations WHERE tenant_id = ? AND operation_id = ? LIMIT 1",
+        (tenant_id, operation_id),
     ).fetchone()
     return row is not None
 
@@ -108,6 +127,7 @@ def claim_operation(
     db: sqlite3.Connection,
     *,
     operation_id: str,
+    tenant_id: str,
     op: str,
     actor_id: str,
 ) -> None:
@@ -119,10 +139,10 @@ def claim_operation(
     """
     db.execute(
         """
-        INSERT INTO applied_operations (operation_id, applied_at, op, actor_id)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO applied_operations (operation_id, tenant_id, applied_at, op, actor_id)
+        VALUES (?, ?, ?, ?, ?)
         """,
-        (operation_id, utc_now_iso(), op, actor_id),
+        (operation_id, tenant_id, utc_now_iso(), op, actor_id),
     )
 
 
@@ -149,6 +169,7 @@ def append(
     event = AuditEvent(
         event_id=new_id("evt_"),
         operation_id=command.operation_id,
+        tenant_id=command.tenant_id,
         op=command.op.value if hasattr(command.op, "value") else str(command.op),
         actor_id=command.actor_id,
         entity_type=entity_type,
@@ -164,14 +185,15 @@ def append(
     db.execute(
         """
         INSERT INTO audit_events (
-            event_id, operation_id, op, actor_id,
+            event_id, operation_id, tenant_id, op, actor_id,
             entity_type, entity_id, effective_date, recorded_at,
             schema_version, before_json, after_json, detail
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             event.event_id,
             event.operation_id,
+            event.tenant_id,
             event.op,
             event.actor_id,
             event.entity_type,
@@ -201,14 +223,15 @@ def _row_to_event(row: sqlite3.Row) -> dict:
 def list_events(
     db: sqlite3.Connection,
     *,
+    tenant_id: str,
     limit: int = 200,
     entity_type: Optional[str] = None,
     entity_id: Optional[str] = None,
     operation_id: Optional[str] = None,
 ) -> list[dict]:
     """Return recent audit events, optionally filtered."""
-    clauses = []
-    params: list[Any] = []
+    clauses = ["tenant_id = ?"]
+    params: list[Any] = [tenant_id]
 
     if entity_type:
         clauses.append("entity_type = ?")
@@ -232,16 +255,24 @@ def list_events(
     return [_row_to_event(r) for r in rows]
 
 
-def get_by_operation(db: sqlite3.Connection, operation_id: str) -> list[dict]:
+def get_by_operation(
+    db: sqlite3.Connection, tenant_id: str, operation_id: str
+) -> list[dict]:
     """All events produced by a single operation_id (normally 0 or 1)."""
-    return list_events(db, operation_id=operation_id, limit=10)
+    return list_events(
+        db, tenant_id=tenant_id, operation_id=operation_id, limit=10
+    )
 
 
 def entity_history(
     db: sqlite3.Connection,
+    tenant_id: str,
     entity_type: str,
     entity_id: str,
     limit: int = 100,
 ) -> list[dict]:
     """Full change history for one entity."""
-    return list_events(db, entity_type=entity_type, entity_id=entity_id, limit=limit)
+    return list_events(
+        db, tenant_id=tenant_id, entity_type=entity_type,
+        entity_id=entity_id, limit=limit,
+    )

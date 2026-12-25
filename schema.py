@@ -213,6 +213,7 @@ class MutationCommand:
     operation_id: str                    # client-supplied or generated; used for idempotency
     op: MutationOp
     actor_id: str                        # who is performing the action
+    tenant_id: str
     payload: dict                        # operation-specific fields
     effective_from: Optional[str] = None # when the change should take effect
     created_at: str = field(default_factory=utc_now_iso)
@@ -226,6 +227,7 @@ class AuditEvent:
     """
     event_id: str
     operation_id: str
+    tenant_id: str
     op: str
     actor_id: str
     entity_type: str
@@ -280,6 +282,10 @@ def command_from_dict(data: dict) -> MutationCommand:
     if not actor_id or not isinstance(actor_id, str):
         raise ValueError("actor_id is required")
 
+    tenant_id = data.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id is required")
+
     payload = data.get("payload")
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
@@ -295,6 +301,7 @@ def command_from_dict(data: dict) -> MutationCommand:
         operation_id=operation_id,
         op=op,
         actor_id=actor_id.strip(),
+        tenant_id=tenant_id.strip(),
         payload=payload,
         effective_from=effective_from,
         schema_version=str(data.get("schema_version", "1.0")),
@@ -309,6 +316,7 @@ EXAMPLE_HIRE = {
     "operation_id": "op_demo_hire_001",
     "op": "hire_employee",
     "actor_id": "admin",
+    "tenant_id": "demo-co",
     "effective_from": "2026-01-15",
     "payload": {
         "legal_name": "Alex Example",
@@ -327,6 +335,7 @@ EXAMPLE_TERMINATE = {
     "operation_id": "op_demo_term_001",
     "op": "terminate_employee",
     "actor_id": "hr_staff_1",
+    "tenant_id": "demo-co",
     "effective_from": "2026-03-14",
     "payload": {
         "person_id": "person_xxxxxxxxxxxx",
