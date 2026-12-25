@@ -194,6 +194,102 @@ class MutationLayerTests(unittest.TestCase):
         self.assertIsNotNone(emp)
         self.assertEqual(emp["status"], "terminated")
 
+    def test_successful_hire_records_effective_date_and_reason_code(self):
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_hire_reason",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_hire_reason",
+                "legal_name": "Hire Reason Person",
+                "reason_code": "new_hire",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["result"]["reason_code"], "new_hire")
+        employment = self.db.execute(
+            """
+            SELECT status, hire_date, effective_from
+            FROM employments
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+            """,
+            ("tenant-a", "person_hire_reason"),
+        ).fetchone()
+        self.assertEqual(
+            (employment["status"], employment["hire_date"], employment["effective_from"]),
+            ("active", "2026-06-01", "2026-06-01"),
+        )
+
+    def test_hire_records_tenant_scoped_audit_event(self):
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_hire_audit",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-07-01",
+            "payload": {
+                "person_id": "person_hire_audit",
+                "legal_name": "Hire Audit Person",
+                "reason_code": "new_hire",
+            },
+        }, role="admin")
+        self.assertEqual(result["status"], "applied")
+
+        event = self.db.execute(
+            """
+            SELECT tenant_id, effective_date, after_json
+            FROM audit_events WHERE operation_id = ?
+            """,
+            ("op_hire_audit",),
+        ).fetchone()
+        self.assertEqual(event["tenant_id"], "tenant-a")
+        self.assertEqual(event["effective_date"], "2026-07-01")
+        self.assertEqual(json.loads(event["after_json"])["reason_code"], "new_hire")
+
+    def test_hire_cannot_be_mutated_across_tenant_boundary(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_cross_tenant_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {
+                "person_id": "person_tenant_hire",
+                "legal_name": "Tenant Hire Person",
+                "reason_code": "new_hire",
+            },
+        }, role="admin")
+        result = self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_cross_tenant_hire_term",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_tenant_hire",
+                "reason_code": "involuntary",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "pending")
+        employment = self.db.execute(
+            """
+            SELECT status FROM employments
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+            """,
+            ("tenant-a", "person_tenant_hire"),
+        ).fetchone()
+        self.assertEqual(employment["status"], "active")
+        self.assertEqual(
+            audit_log.get_by_operation(
+                self.db, "tenant-b", "op_cross_tenant_hire_term"
+            ),
+            [],
+        )
+
     def test_termination_records_effective_date_and_reason_code(self):
         hire = self._submit({
             "tenant_id": "tenant-a",

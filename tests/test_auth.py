@@ -438,6 +438,60 @@ class AuthTests(unittest.TestCase):
                 "SELECT rate FROM employees WHERE id = 'DEMO-003'"
             ).fetchone()
             self.assertEqual(employee['rate'], '24.00')
+    def test_approved_hire_uses_canonical_mutation_and_audit(self):
+        pat, sam = self.as_('pat'), self.as_('sam')
+        status, _, created = call(
+            'POST',
+            '/api/requests/create',
+            {
+                'text': 'Hire Casey New effective 2026-05-01',
+                'reason_code': 'new_hire',
+            },
+            pat,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created['status'], 'Pending approval')
+        self.assertEqual(
+            call(
+                'POST',
+                '/api/requests/decide',
+                {'id': created['id'], 'decision': 'approve'},
+                sam,
+            )[0],
+            200,
+        )
+
+        with app.session() as db:
+            event = db.execute(
+                """
+                SELECT tenant_id, effective_date, after_json
+                FROM audit_events
+                WHERE tenant_id = 'demo-co' AND op = 'hire_employee'
+                  AND effective_date = '2026-05-01'
+                """
+            ).fetchone()
+            self.assertIsNotNone(event)
+            after = json.loads(event['after_json'])
+            self.assertEqual(after['reason_code'], 'new_hire')
+            person = db.execute(
+                """
+                SELECT person_id FROM persons
+                WHERE tenant_id = 'demo-co' AND legal_name = 'Casey New'
+                """
+            ).fetchone()
+            self.assertIsNotNone(person)
+            employment = db.execute(
+                """
+                SELECT status, hire_date FROM employments
+                WHERE tenant_id = 'demo-co' AND person_id = ?
+                  AND effective_to IS NULL
+                """,
+                (person['person_id'],),
+            ).fetchone()
+            self.assertEqual(
+                (employment['status'], employment['hire_date']),
+                ('active', '2026-05-01'),
+            )
     def test_history_exception_and_performance_pages_load(self):
         admin = self.as_('admin')
         for p in ('/api/hr/history', '/api/exceptions', '/api/exceptions/events', '/api/performance/records'):

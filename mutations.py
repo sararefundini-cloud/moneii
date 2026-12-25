@@ -257,6 +257,12 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     """
     p = cmd.payload
     _require(p, "legal_name")
+    reason_code = p.get("reason_code")
+    if reason_code is not None and (
+        not isinstance(reason_code, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", reason_code)
+    ):
+        raise ValueError("reason_code must be 1-64 letters, digits, '_' or '-'")
 
     effective = _parse_date(cmd.effective_from or p.get("hire_date"), "effective_from")
     if not effective:
@@ -303,6 +309,8 @@ def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "employment_id": employment_id,
         "created": ["person", "employment"],
     }
+    if reason_code is not None:
+        result["reason_code"] = reason_code
 
     # Optional compensation
     if p.get("rate"):

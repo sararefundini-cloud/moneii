@@ -10,6 +10,38 @@ def states(db):
     return {employee['id']: employee for employee in workflow.employees(db)}
 
 
+def record_hire(db, request_id, actor, tenant_id):
+    request = db.execute(
+        'SELECT * FROM requests WHERE id = ?', (request_id,)
+    ).fetchone()
+    if request['kind'] != 'hire' or request['status'] != 'Approved':
+        return
+
+    params = json.loads(request['params'])
+    scope = hashlib.sha256(tenant_id.encode('utf-8')).hexdigest()[:16]
+    person_id = f"person_{scope}_hire_{request_id}"
+    result = command_queue.submit_canonical(
+        db,
+        {
+            'operation_id': f'activity-hire-{scope}-{request_id}',
+            'op': 'hire_employee',
+            'effective_from': params['date'],
+            'payload': {
+                'person_id': person_id,
+                'legal_name': params['legal_name'],
+                'reason_code': params['reason_code'],
+            },
+        },
+        actor_id=actor,
+        tenant_id=tenant_id,
+        role='hr_staff',
+    )
+    if result['status'] not in ('applied', 'duplicate'):
+        raise ValueError(
+            result.get('error') or f"Change was not applied: {result['status']}"
+        )
+
+
 def record_relocation(db, request_id, actor, tenant_id, before):
     request = db.execute(
         'SELECT * FROM requests WHERE id = ?', (request_id,)

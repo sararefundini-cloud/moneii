@@ -321,6 +321,7 @@ EXAMPLE_HIRE = {
     "effective_from": "2026-01-15",
     "payload": {
         "legal_name": "Alex Example",
+        "reason_code": "new_hire",
         "preferred_name": "Alex",
         "employment_type": "full_time",
         "pay_type": "hourly",

@@ -36,9 +36,10 @@ else if(r.decided_by)box.append(text('p',`Decided by ${r.decided_by} at ${r.deci
 $('rpeople').replaceChildren();emps.forEach(e=>$('rpeople').append(text('p',`${e.id} · ${e.name} · works in ${e.work_state||'unknown'} · ${e.termination_date?'terminated '+e.termination_date:'active'}`)))}
 $('reqform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/requests/create',{requester:$('rwho').value,text:$('rtext').value,reason_code:$('rreason').value});$('rmsg').textContent=`Request #${x.id}: ${x.status}`;$('rtext').value='';$('rreason').value='';await loadRequests()}catch(err){$('rmsg').textContent=err.message}});
 document.querySelector('[data-tab="requests"]').addEventListener('click',()=>loadRequests().catch(showError));
-$('rreason').parentElement.firstChild.textContent='Reason code (required for termination or pay change) ';
-$('rreason').placeholder='e.g. voluntary_resignation or merit_increase';
+$('rreason').parentElement.firstChild.textContent='Reason code (required for hire, termination or pay change) ';
+$('rreason').placeholder='e.g. new_hire, voluntary_resignation or merit_increase';
 $('reqform').previousElementSibling.append(document.createTextNode(' For pay changes, write "Jordan Sample pay changed from $78,000 to $84,000 effective 2026-04-01".'));
+$('reqform').previousElementSibling.append(document.createTextNode(' For hires, write "Hire Avery Example effective 2026-05-01".'));
 
 let me=null;
 function enter(u){me=u;$('login').hidden=true;$('app').hidden=false;$('who').replaceChildren(text('span',`Signed in as ${u.display} (${u.role}) `));const b=text('button','Sign out');b.type='button';b.addEventListener('click',async()=>{try{await api('/api/logout',{})}catch(e){}location.reload()});$('who').append(b);if(u.role==='approver'){const market=document.querySelector('[data-tab="market"]');if(market)market.hidden=true;['payroll','master','history'].forEach(t=>document.querySelector('[data-tab="'+t+'"]').hidden=true)}['rwho','breviewer'].forEach(id=>{$(id).value=u.username;$(id).readOnly=true});boot().catch(showError)}

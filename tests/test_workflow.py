@@ -99,4 +99,22 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(self.state()['rate'], '84000.00')
 
+    def test_hire_request_requires_effective_date_and_reason_code(self):
+        missing = self.make('Hire Avery Example')
+        self.assertEqual(missing['status'], 'Needs clarification')
+        self.assertEqual(w.list_requests(self.db)[0]['tasks'], [])
+        ready = self.make(
+            'Hire Avery Example effective 2026-05-01',
+            reason_code='new_hire',
+        )
+        self.assertEqual(ready['status'], 'Pending approval')
+        self.assertEqual(w.list_requests(self.db)[0]['kind'], 'hire')
+
+    def test_hire_request_rejects_existing_employee_name(self):
+        request = self.make(
+            'Hire Jordan Sample effective 2026-05-01',
+            reason_code='new_hire',
+        )
+        self.assertEqual(request['status'], 'Needs clarification')
+
 if __name__ == '__main__': unittest.main()

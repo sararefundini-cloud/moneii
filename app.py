@@ -457,6 +457,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/requests/decide':
                     before=activity.states(db)
                     rid=workflow.decide(db,data)
+                    activity.record_hire(
+                        db,rid,user['username'],user['tenant_id']
+                    )
                     activity.record_relocation(
                         db,rid,user['username'],user['tenant_id'],before
                     )

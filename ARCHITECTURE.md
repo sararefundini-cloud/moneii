@@ -104,6 +104,8 @@ Others are defined in the enum and return “not yet implemented”.
 
 Compensation updates require an effective date and reason code. Audit details include the old and new pay rates; a caller must supply `old_rate` if there is no current compensation version to compare.
 
+Approved hires entered in Life Events use the same checkpoint, with the authenticated tenant, effective date, and reason code included in the mutation and audit event.
+
 ### Idempotency
 
 1. Optimistic check: `applied_operations` lookup

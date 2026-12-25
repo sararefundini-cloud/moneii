@@ -12,6 +12,7 @@ STATES = ('Alabama,Alaska,Arizona,Arkansas,California,Colorado,Connecticut,Delaw
 KINDS = [('relocation', r'\b(moved|moves|relocated|relocating|relocation|moving)\b'),
          ('termination', r'\b(terminated|terminate|resigned|resigns|resign|quit|last day|laid off|fired)\b'),
          ('pay_change', r'\b(?:pay|salary|wage|compensation)\s+(?:changed?|increased?|decreased?|adjusted?|raise|increase|decrease)\b|\b(?:pay|salary)\s+raise\b|\bpay\s+cut\b'),
+         ('hire', r'\b(hire|hiring|hired|onboard|onboarding)\b'),
          ('leave', r'\b(medical leave|maternity|paternity|fmla|parental leave|leave of absence|on leave)\b')]
 LEAVE_REVIEW = 'LEGAL REVIEW BEFORE APPROVING: FMLA / paternity / parental leave is on record or mentioned. Check eligibility, leave policy, pay at stake, timing and reason with HR compliance or counsel'
 SIGNOFF = 'SIGN-OFF'
@@ -23,9 +24,16 @@ TASKS = {
  'termination': ['Payroll: review final pay, PTO payout and state final-pay timing', 'Benefits: review end date and continuation notices',
                  'IT: schedule system access removal', 'Set termination date (applied on approval)'],
  'pay_change': ['Review updated pay amount (applied on approval)'],
+ 'hire': ['Create employee record (applied on approval)'],
  'leave': ['Check leave eligibility and notice requirements with HR', 'Payroll: review pay and benefit-deduction impact', 'Notify manager and arrange coverage']}
 STATE_SQL = "(SELECT state FROM work_location w WHERE w.employee_id=e.id ORDER BY effective_date DESC,id DESC LIMIT 1)"
 PAY_AMOUNT = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?'
+HIRE_NAME = re.compile(
+    r'\b(?:hire|hiring|hired|onboard(?:ing)?)\s*[:,]?\s+'
+    r'(?:(?:a|an|new)\s+)*(?:employee\s+)?'
+    r'(.+?)(?=\s+(?:effective|starting|start(?:s|ed)?|on)\b|$)',
+    re.IGNORECASE,
+)
 
 def _pay_amount(value):
     try:
@@ -61,9 +69,25 @@ def analyze(text, emps):
     kind = next((k for k, rx in KINDS if re.search(rx, t)), None)
     named = [e for e in emps if e['name'].lower() in t]
     emp = named[0] if len(named) == 1 else None
-    if not kind: problems.append('Could not recognize an event type (relocation, termination or leave).')
-    if not named: problems.append('No known employee is named in the request.')
-    elif len(named) > 1: problems.append('Name exactly one employee per request.')
+    if not kind: problems.append('Could not recognize an event type (relocation, termination, pay change, hire or leave).')
+    if kind == 'hire':
+        hire_name = HIRE_NAME.search(text)
+        name = hire_name.group(1).strip(' \t,.;:') if hire_name else ''
+        if (
+            not name
+            or len(name) > 100
+            or not any(char.isalpha() for char in name)
+            or any(not (char.isalpha() or char in " '-.") for char in name)
+        ):
+            problems.append('Name the new employee before the effective date.')
+        elif any(e['name'].casefold() == name.casefold() for e in emps):
+            problems.append('That employee name is already in the roster.')
+        else:
+            params['legal_name'] = name
+    elif not named:
+        problems.append('No known employee is named in the request.')
+    elif len(named) > 1:
+        problems.append('Name exactly one employee per request.')
     m = re.search(r'\b\d{4}-\d{2}-\d{2}\b', text)
     if m:
         try: params['date'] = date.fromisoformat(m.group()).isoformat()
@@ -100,6 +124,8 @@ def analyze(text, emps):
                     params['pay_type'] = emp['pay_type']
             except ValueError:
                 problems.append('Pay amounts must be valid amounts up to 1,000,000,000.')
+    if kind == 'hire' and 'date' not in params:
+        problems.append('Hire needs an effective date (YYYY-MM-DD).')
     return kind, emp, params, problems
 
 def create(db, data):
@@ -109,7 +135,7 @@ def create(db, data):
     text, who = text.strip(), who.strip()
     emps = [dict(x) for x in db.execute(f'SELECT e.id,e.name,e.pay_type,e.rate,e.termination_date,{STATE_SQL} AS state FROM employees e')]
     kind, emp, params, problems = analyze(text, emps)
-    if kind in ('termination', 'pay_change'):
+    if kind in ('termination', 'pay_change', 'hire'):
         reason_code = data.get('reason_code')
         if not isinstance(reason_code, str) or not re.fullmatch(
             r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', reason_code
