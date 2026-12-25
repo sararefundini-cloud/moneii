@@ -63,6 +63,59 @@ def record_relocation(db, request_id, actor, tenant_id, before):
     )
 
 
+def record_termination(db, request_id, actor, tenant_id, before):
+    request = db.execute(
+        'SELECT * FROM requests WHERE id = ?', (request_id,)
+    ).fetchone()
+    if request['kind'] != 'termination' or request['status'] != 'Approved':
+        return
+
+    employee = before[request['employee_id']]
+    params = json.loads(request['params'])
+    scope = hashlib.sha256(tenant_id.encode('utf-8')).hexdigest()[:16]
+    person_id = f"person_{scope}_{request['employee_id']}"
+
+    def submit(operation_id, op, effective_from, payload):
+        result = command_queue.submit_canonical(
+            db,
+            {
+                'operation_id': operation_id,
+                'op': op,
+                'effective_from': effective_from,
+                'payload': payload,
+            },
+            actor_id=actor,
+            tenant_id=tenant_id,
+            role='hr_staff',
+        )
+        if result['status'] not in ('applied', 'duplicate'):
+            raise ValueError(
+                result.get('error') or f"Change was not applied: {result['status']}"
+            )
+
+    if not db.execute(
+        'SELECT 1 FROM persons WHERE tenant_id = ? AND person_id = ?',
+        (tenant_id, person_id),
+    ).fetchone():
+        submit(
+            f'activity-link-{scope}-{request["employee_id"]}',
+            'hire_employee',
+            '2000-01-01',
+            {
+                'person_id': person_id,
+                'legal_name': employee['name'],
+                'state': employee['work_state'],
+            },
+        )
+
+    submit(
+        f'activity-termination-{scope}-{request_id}',
+        'terminate_employee',
+        params['date'],
+        {'person_id': person_id, 'reason_code': params['reason_code']},
+    )
+
+
 def listing(db, tenant_id):
     return [
         dict(row) for row in db.execute(

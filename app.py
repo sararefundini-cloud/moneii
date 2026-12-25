@@ -460,6 +460,9 @@ class Handler(BaseHTTPRequestHandler):
                     activity.record_relocation(
                         db,rid,user['username'],user['tenant_id'],before
                     )
+                    activity.record_termination(
+                        db,rid,user['username'],user['tenant_id'],before
+                    )
                     return self.respond(200,{'id':rid,'ok':True})
                 if path=='/api/requests/task':
                     return self.respond(200,{'id':workflow.complete_task(db,data,user['username'],user['role']),'ok':True})

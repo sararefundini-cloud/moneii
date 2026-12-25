@@ -10,18 +10,21 @@ class WorkflowTests(unittest.TestCase):
         CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,action TEXT,entity TEXT,detail TEXT);''')
         db.executemany('INSERT INTO employees VALUES(?,?,?,?,?)', [('D1', 'Alex Example', 'hourly', '25', '2026-03-14'), ('D2', 'Jordan Sample', 'salary', '78000', None)])
         w.setup(db)
-    def make(self, text, who='Pat'): return w.create(self.db, {'text': text, 'requester': who})
+    def make(self, text, who='Pat', reason_code=None):
+        data = {'text': text, 'requester': who}
+        if reason_code is not None: data['reason_code'] = reason_code
+        return w.create(self.db, data)
     def state(self, eid='D2'): return [e for e in w.employees(self.db) if e['id'] == eid][0]
 
     def test_termination_with_leave_on_record_is_flagged(self):
         self.make('Jordan Sample paternity leave starts 2026-05-02')
-        self.make('Jordan Sample terminated 2026-05-01')
+        self.make('Jordan Sample terminated 2026-05-01', reason_code='voluntary_resignation')
         self.assertIn('LEGAL REVIEW', w.list_requests(self.db)[0]['tasks'][2]['title'])
     def test_termination_without_leave_is_not_flagged(self):
-        self.make('Jordan Sample terminated 2026-05-01')
+        self.make('Jordan Sample terminated 2026-05-01', reason_code='voluntary_resignation')
         self.assertNotIn('LEGAL REVIEW', w.list_requests(self.db)[0]['tasks'][0]['title'])
     def test_termination_blocked_until_two_different_people_sign_off(self):
-        r = self.make('Jordan Sample terminated 2026-05-01')
+        r = self.make('Jordan Sample terminated 2026-05-01', reason_code='voluntary_resignation')
         ok = {'id': r['id'], 'decision': 'approve', 'approver': 'Sam'}
         with self.assertRaises(ValueError): w.decide(self.db, ok)
         a, b = [t['id'] for t in w.list_requests(self.db)[0]['tasks'][:2]]
@@ -52,8 +55,8 @@ class WorkflowTests(unittest.TestCase):
     def test_gibberish_is_not_pretended_to_be_understood(self):
         self.assertEqual(self.make('asdf')['status'], 'Needs clarification')
     def test_termination_needs_date_then_applies(self):
-        self.assertEqual(self.make('Jordan Sample resigned')['status'], 'Needs clarification')
-        r = self.make('Jordan Sample resigned, last day 2026-05-01')
+        self.assertEqual(self.make('Jordan Sample resigned', reason_code='voluntary_resignation')['status'], 'Needs clarification')
+        r = self.make('Jordan Sample resigned, last day 2026-05-01', reason_code='voluntary_resignation')
         for t, who in zip(w.list_requests(self.db)[0]['tasks'][:2], ('admin', 'sam')): w.complete_task(self.db, {'id': t['id']}, who)
         w.decide(self.db, {'id': r['id'], 'decision': 'approve', 'approver': 'Sam'})
         self.assertEqual(self.state()['termination_date'], '2026-05-01')
@@ -73,6 +76,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.state()['work_state'], 'West Virginia')
     def test_same_state_and_already_terminated_flagged(self):
         self.assertEqual(self.make('Jordan Sample moved to Indiana')['status'], 'Needs clarification')
-        self.assertEqual(self.make('Alex Example resigned 2026-06-01')['status'], 'Needs clarification')
+        self.assertEqual(self.make('Alex Example resigned 2026-06-01', reason_code='voluntary_resignation')['status'], 'Needs clarification')
+
+    def test_termination_requires_reason_code(self):
+        r = self.make('Jordan Sample resigned effective 2026-05-01')
+        self.assertEqual(r['status'], 'Needs clarification')
+        self.assertEqual(w.list_requests(self.db)[0]['tasks'], [])
 
 if __name__ == '__main__': unittest.main()

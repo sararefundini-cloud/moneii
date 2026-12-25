@@ -12,6 +12,7 @@ Covers the five required scenarios:
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -142,7 +143,11 @@ class MutationLayerTests(unittest.TestCase):
             "op": "terminate_employee",
             "actor_id": "admin",
             "effective_from": "2026-06-01",
-            "payload": {"person_id": person_id, "notes": "early term"},
+            "payload": {
+                "person_id": person_id,
+                "reason_code": "voluntary_resignation",
+                "notes": "early term",
+            },
         }
         term = self._submit(term_command, role="admin")
         self.assertEqual(term["status"], "pending")
@@ -188,6 +193,111 @@ class MutationLayerTests(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(emp)
         self.assertEqual(emp["status"], "terminated")
+
+    def test_termination_records_effective_date_and_reason_code(self):
+        hire = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_termination_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_termination", "legal_name": "Terminated Person"},
+        }, role="admin")
+        self.assertEqual(hire["status"], "applied")
+
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_termination_apply",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_termination",
+                "reason_code": "voluntary_resignation",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        current = self.db.execute(
+            """
+            SELECT status, termination_date, termination_reason_code
+            FROM employments
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+            """,
+            ("tenant-a", "person_termination"),
+        ).fetchone()
+        self.assertEqual(
+            (current["status"], current["termination_date"], current["termination_reason_code"]),
+            ("terminated", "2026-06-01", "voluntary_resignation"),
+        )
+
+    def test_termination_records_tenant_scoped_audit_event(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_audit_term_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_audit_term", "legal_name": "Audit Term"},
+        }, role="admin")
+        result = self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_audit_term",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_audit_term",
+                "reason_code": "end_of_contract",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "applied")
+        event = self.db.execute(
+            """
+            SELECT tenant_id, effective_date, after_json
+            FROM audit_events WHERE operation_id = ?
+            """,
+            ("op_audit_term",),
+        ).fetchone()
+        self.assertEqual(event["tenant_id"], "tenant-a")
+        self.assertEqual(event["effective_date"], "2026-06-01")
+        self.assertEqual(json.loads(event["after_json"])["reason_code"], "end_of_contract")
+
+    def test_termination_cannot_cross_tenant_boundary(self):
+        self._submit({
+            "tenant_id": "tenant-a",
+            "operation_id": "op_cross_tenant_term_hire",
+            "op": "hire_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-01-01",
+            "payload": {"person_id": "person_tenant_boundary", "legal_name": "Tenant A Person"},
+        }, role="admin")
+        result = self._submit({
+            "tenant_id": "tenant-b",
+            "operation_id": "op_cross_tenant_term",
+            "op": "terminate_employee",
+            "actor_id": "admin",
+            "effective_from": "2026-06-01",
+            "payload": {
+                "person_id": "person_tenant_boundary",
+                "reason_code": "involuntary",
+            },
+        }, role="admin")
+
+        self.assertEqual(result["status"], "pending")
+        employment = self.db.execute(
+            """
+            SELECT status FROM employments
+            WHERE tenant_id = ? AND person_id = ? AND effective_to IS NULL
+            """,
+            ("tenant-a", "person_tenant_boundary"),
+        ).fetchone()
+        self.assertEqual(employment["status"], "active")
+        self.assertEqual(
+            audit_log.get_by_operation(self.db, "tenant-b", "op_cross_tenant_term"),
+            [],
+        )
 
     def test_canonical_mutations_are_tenant_scoped(self):
         hired = self._submit({
@@ -464,7 +574,10 @@ class MutationLayerTests(unittest.TestCase):
             "op": "terminate_employee",
             "actor_id": "admin",
             "effective_from": "2026-01-01",
-            "payload": {"person_id": "person_does_not_exist"},
+            "payload": {
+                "person_id": "person_does_not_exist",
+                "reason_code": "voluntary_resignation",
+            },
         }, role="admin")
         self.assertEqual(r4["status"], "pending")
 

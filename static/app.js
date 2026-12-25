@@ -34,7 +34,7 @@ r.tasks.forEach(t=>{const row=document.createElement('p');row.append(text('span'
 if(r.status==='Pending approval'&&['approver','admin'].includes(me.role)){['Approve','Reject'].forEach(a=>{const b=text('button',a);b.type='button';b.addEventListener('click',()=>act('/api/requests/decide',{id:r.id,decision:a.toLowerCase(),approver:''}));box.append(b)})}
 else if(r.decided_by)box.append(text('p',`Decided by ${r.decided_by} at ${r.decided_at}`));$('rlist').append(box)});
 $('rpeople').replaceChildren();emps.forEach(e=>$('rpeople').append(text('p',`${e.id} · ${e.name} · works in ${e.work_state||'unknown'} · ${e.termination_date?'terminated '+e.termination_date:'active'}`)))}
-$('reqform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/requests/create',{requester:$('rwho').value,text:$('rtext').value});$('rmsg').textContent=`Request #${x.id}: ${x.status}`;$('rtext').value='';await loadRequests()}catch(err){$('rmsg').textContent=err.message}});
+$('reqform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/requests/create',{requester:$('rwho').value,text:$('rtext').value,reason_code:$('rreason').value});$('rmsg').textContent=`Request #${x.id}: ${x.status}`;$('rtext').value='';$('rreason').value='';await loadRequests()}catch(err){$('rmsg').textContent=err.message}});
 document.querySelector('[data-tab="requests"]').addEventListener('click',()=>loadRequests().catch(showError));
 
 let me=null;

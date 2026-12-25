@@ -340,7 +340,7 @@ EXAMPLE_TERMINATE = {
     "payload": {
         "person_id": "person_xxxxxxxxxxxx",
         "employment_id": "emp_xxxxxxxxxxxx",
-        "reason": "voluntary",
+        "reason_code": "voluntary_resignation",
         "notes": "Final day before planned leave"
     }
 }

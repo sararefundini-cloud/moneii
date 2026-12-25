@@ -93,7 +93,7 @@ Every change is a `MutationCommand`:
   "effective_from": "2026-03-14",
   "payload": {
     "person_id": "person_xxxxxxxxxxxx",
-    "reason": "voluntary",
+    "reason_code": "voluntary_resignation",
     "notes": "Final day"
   }
 }

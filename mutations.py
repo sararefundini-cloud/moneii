@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import date
+import re
 from typing import Any, Optional
 
 import org_graph
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS employments (
     employment_type   TEXT NOT NULL DEFAULT 'full_time',
     hire_date         TEXT,
     termination_date  TEXT,
+    termination_reason_code TEXT,
     notes             TEXT,
     effective_from    TEXT NOT NULL,
     effective_to      TEXT,
@@ -155,6 +157,13 @@ def setup(db: sqlite3.Connection) -> None:
                 f"ALTER TABLE {table} "
                 "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'demo-co'"
             )
+    employment_columns = {
+        row[1] for row in db.execute("PRAGMA table_info(employments)")
+    }
+    if "termination_reason_code" not in employment_columns:
+        db.execute(
+            "ALTER TABLE employments ADD COLUMN termination_reason_code TEXT"
+        )
     db.executescript("""
         CREATE INDEX IF NOT EXISTS idx_persons_tenant_person ON persons(tenant_id, person_id);
         CREATE INDEX IF NOT EXISTS idx_employments_tenant_person ON employments(tenant_id, person_id);
@@ -330,7 +339,12 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
     Does not delete history.
     """
     p = cmd.payload
-    _require(p, "person_id")
+    _require(p, "person_id", "reason_code")
+    reason_code = p["reason_code"]
+    if not isinstance(reason_code, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", reason_code
+    ):
+        raise ValueError("reason_code must be 1-64 letters, digits, '_' or '-'")
 
     person_id = p["person_id"]
     effective = _parse_date(cmd.effective_from or p.get("termination_date"), "effective_from")
@@ -365,15 +379,16 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         """
         INSERT INTO employments(
             employment_id, tenant_id, person_id, status, employment_type,
-            hire_date, termination_date, notes,
+            hire_date, termination_date, termination_reason_code, notes,
             effective_from, effective_to, recorded_at, recorded_by
         )
-        SELECT ?, tenant_id, person_id, ?, employment_type, hire_date, ?, ?,
+        SELECT ?, tenant_id, person_id, ?, employment_type, hire_date, ?, ?, ?,
                ?, NULL, ?, ?
         FROM employments WHERE tenant_id = ? AND employment_id = ?
         """,
         (
-            new_emp_id, PersonStatus.TERMINATED.value, effective, p.get("notes"),
+            new_emp_id, PersonStatus.TERMINATED.value, effective, reason_code,
+            p.get("notes"),
             effective, cmd.created_at, cmd.actor_id, cmd.tenant_id, employment_id,
         ),
     )
@@ -398,6 +413,7 @@ def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
         "employment_id": new_emp_id,
         "previous_employment_id": employment_id,
         "termination_date": effective,
+        "reason_code": reason_code,
         "status": PersonStatus.TERMINATED.value,
     }
 

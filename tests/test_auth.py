@@ -1,4 +1,4 @@
-import csv, io, ipaddress, sqlite3, sys, tempfile, threading, unittest
+import csv, io, ipaddress, json, sqlite3, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -336,6 +336,67 @@ class AuthTests(unittest.TestCase):
         finally:
             with app.session() as db:
                 db.execute("UPDATE users SET tenant_id = 'demo-co' WHERE username = 'sam'")
+    def test_approved_termination_uses_canonical_mutation_and_audit(self):
+        pat, sam, admin = self.as_('pat'), self.as_('sam'), self.as_('admin')
+        status, _, created = call(
+            'POST',
+            '/api/requests/create',
+            {
+                'text': 'Taylor Test resigned effective 2026-04-15',
+                'reason_code': 'voluntary_resignation',
+            },
+            pat,
+        )
+        self.assertEqual(status, 201)
+        requests = call('GET', '/api/requests', None, pat)[2]['requests']
+        request = next(row for row in requests if row['id'] == created['id'])
+        signoffs = [task for task in request['tasks'] if task['title'].startswith('SIGN-OFF')]
+        self.assertEqual(len(signoffs), 2)
+        self.assertEqual(
+            call('POST', '/api/requests/task', {'id': signoffs[0]['id']}, admin)[0],
+            200,
+        )
+        self.assertEqual(
+            call('POST', '/api/requests/task', {'id': signoffs[1]['id']}, sam)[0],
+            200,
+        )
+        self.assertEqual(
+            call(
+                'POST',
+                '/api/requests/decide',
+                {'id': created['id'], 'decision': 'approve'},
+                sam,
+            )[0],
+            200,
+        )
+
+        with app.session() as db:
+            event = db.execute(
+                """
+                SELECT tenant_id, effective_date, after_json
+                FROM audit_events
+                WHERE tenant_id = 'demo-co' AND op = 'terminate_employee'
+                  AND effective_date = '2026-04-15'
+                """
+            ).fetchone()
+            self.assertIsNotNone(event)
+            self.assertEqual(
+                json.loads(event['after_json'])['reason_code'],
+                'voluntary_resignation',
+            )
+            employment = db.execute(
+                """
+                SELECT status, termination_date, termination_reason_code
+                FROM employments
+                WHERE tenant_id = 'demo-co' AND status = 'terminated'
+                  AND termination_date = '2026-04-15'
+                """
+            ).fetchone()
+            self.assertIsNotNone(employment)
+            self.assertEqual(
+                (employment['status'], employment['termination_reason_code']),
+                ('terminated', 'voluntary_resignation'),
+            )
     def test_history_exception_and_performance_pages_load(self):
         admin = self.as_('admin')
         for p in ('/api/hr/history', '/api/exceptions', '/api/exceptions/events', '/api/performance/records'):

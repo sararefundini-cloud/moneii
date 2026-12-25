@@ -73,6 +73,14 @@ def create(db, data):
     text, who = text.strip(), who.strip()
     emps = [dict(x) for x in db.execute(f'SELECT e.id,e.name,e.termination_date,{STATE_SQL} AS state FROM employees e')]
     kind, emp, params, problems = analyze(text, emps)
+    if kind == 'termination':
+        reason_code = data.get('reason_code')
+        if not isinstance(reason_code, str) or not re.fullmatch(
+            r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', reason_code
+        ):
+            problems.append('Termination needs a valid reason code (1-64 letters, digits, "_" or "-").')
+        else:
+            params['reason_code'] = reason_code
     status = 'Needs clarification' if problems else 'Pending approval'
     cur = db.execute('INSERT INTO requests(text,requester,kind,employee_id,params,problems,status,created_at) VALUES(?,?,?,?,?,?,?,?)',
                      (text, who, kind, emp['id'] if emp else None, json.dumps(params), json.dumps(problems), status, now()))
