@@ -1,0 +1,505 @@
+"""
+Mutation protocol for Moneii.
+
+Each function validates a specific operation, applies the state change
+to the effective-dated tables, and returns the entities that were
+created or modified so the caller can write audit events.
+
+These functions do NOT talk to the command queue or the audit log.
+They are pure "apply this validated change" helpers.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date
+from typing import Any, Optional
+
+from schema import (
+    MutationCommand,
+    MutationOp,
+    PersonStatus,
+    EmploymentType,
+    PayType,
+    new_id,
+    to_dict,
+)
+
+
+# ---------------------------------------------------------------------------
+# Table setup for the canonical model
+# ---------------------------------------------------------------------------
+
+CANONICAL_DDL = """
+CREATE TABLE IF NOT EXISTS persons (
+    person_id       TEXT PRIMARY KEY,
+    legal_name      TEXT NOT NULL,
+    preferred_name  TEXT,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS employments (
+    employment_id     TEXT PRIMARY KEY,
+    person_id         TEXT NOT NULL REFERENCES persons(person_id),
+    status            TEXT NOT NULL,
+    employment_type   TEXT NOT NULL DEFAULT 'full_time',
+    hire_date         TEXT,
+    termination_date  TEXT,
+    notes             TEXT,
+    effective_from    TEXT NOT NULL,
+    effective_to      TEXT,
+    recorded_at       TEXT NOT NULL,
+    recorded_by       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS positions (
+    position_id   TEXT PRIMARY KEY,
+    title         TEXT NOT NULL,
+    job_code      TEXT,
+    description   TEXT,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS org_units (
+    org_unit_id         TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    parent_org_unit_id  TEXT,
+    cost_center_code    TEXT,
+    created_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS placements (
+    placement_id          TEXT PRIMARY KEY,
+    employment_id         TEXT NOT NULL,
+    person_id             TEXT NOT NULL,
+    position_id           TEXT NOT NULL,
+    org_unit_id           TEXT,
+    reports_to_person_id  TEXT,
+    effective_from        TEXT NOT NULL,
+    effective_to          TEXT,
+    recorded_at           TEXT NOT NULL,
+    recorded_by           TEXT
+);
+
+CREATE TABLE IF NOT EXISTS compensations (
+    compensation_id  TEXT PRIMARY KEY,
+    employment_id    TEXT NOT NULL,
+    person_id        TEXT NOT NULL,
+    pay_type         TEXT NOT NULL,
+    rate             TEXT NOT NULL,
+    currency         TEXT NOT NULL DEFAULT 'USD',
+    frequency        TEXT NOT NULL DEFAULT 'hourly',
+    effective_from   TEXT NOT NULL,
+    effective_to     TEXT,
+    recorded_at      TEXT NOT NULL,
+    recorded_by      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS work_locations_v2 (
+    location_id     TEXT PRIMARY KEY,
+    employment_id   TEXT NOT NULL,
+    person_id       TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    country         TEXT NOT NULL DEFAULT 'US',
+    city            TEXT,
+    effective_from  TEXT NOT NULL,
+    effective_to    TEXT,
+    recorded_at     TEXT NOT NULL,
+    recorded_by     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS benefit_enrollments (
+    enrollment_id   TEXT PRIMARY KEY,
+    employment_id   TEXT NOT NULL,
+    person_id       TEXT NOT NULL,
+    plan_code       TEXT NOT NULL,
+    coverage_level  TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'active',
+    effective_from  TEXT NOT NULL,
+    effective_to    TEXT,
+    recorded_at     TEXT NOT NULL,
+    recorded_by     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_emp_person ON employments(person_id);
+CREATE INDEX IF NOT EXISTS idx_place_person ON placements(person_id);
+CREATE INDEX IF NOT EXISTS idx_comp_person ON compensations(person_id);
+CREATE INDEX IF NOT EXISTS idx_loc_person ON work_locations_v2(person_id);
+"""
+
+
+def setup(db: sqlite3.Connection) -> None:
+    db.executescript(CANONICAL_DDL)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _require(payload: dict, *keys: str) -> None:
+    missing = [k for k in keys if k not in payload or payload[k] in (None, "")]
+    if missing:
+        raise ValueError(f"Missing required field(s): {', '.join(missing)}")
+
+
+def _parse_date(value: Optional[str], field_name: str = "date") -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise ValueError(f"{field_name} must be YYYY-MM-DD")
+
+
+def _close_open_version(db: sqlite3.Connection, table: str, id_col: str, entity_id: str,
+                        close_date: str, id_value: str) -> None:
+    """Set effective_to on the currently open version of a record."""
+    db.execute(
+        f"""
+        UPDATE {table}
+        SET effective_to = ?
+        WHERE {id_col} = ? AND effective_to IS NULL
+        """,
+        (close_date, id_value),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Individual mutation handlers
+# ---------------------------------------------------------------------------
+
+def hire_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """
+    Create Person + Employment + optional Position/Placement/Compensation/Location.
+    Returns dict of created entity ids and snapshots for audit.
+    """
+    p = cmd.payload
+    _require(p, "legal_name")
+
+    effective = _parse_date(cmd.effective_from or p.get("hire_date"), "effective_from")
+    if not effective:
+        raise ValueError("hire_employee requires effective_from or payload.hire_date")
+
+    person_id = p.get("person_id") or new_id("person_")
+    employment_id = new_id("emp_")
+
+    # Person
+    db.execute(
+        "INSERT INTO persons(person_id, legal_name, preferred_name, created_at) VALUES (?,?,?,?)",
+        (person_id, p["legal_name"].strip(), p.get("preferred_name"), cmd.created_at),
+    )
+
+    # Employment
+    emp_type = p.get("employment_type", "full_time")
+    try:
+        EmploymentType(emp_type)
+    except ValueError:
+        raise ValueError(f"Invalid employment_type: {emp_type}")
+
+    db.execute(
+        """
+        INSERT INTO employments(
+            employment_id, person_id, status, employment_type,
+            hire_date, termination_date, notes,
+            effective_from, effective_to, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            employment_id, person_id, PersonStatus.ACTIVE.value, emp_type,
+            effective, None, p.get("notes"),
+            effective, None, cmd.created_at, cmd.actor_id,
+        ),
+    )
+
+    result: dict[str, Any] = {
+        "person_id": person_id,
+        "employment_id": employment_id,
+        "created": ["person", "employment"],
+    }
+
+    # Optional compensation
+    if p.get("rate"):
+        pay_type = p.get("pay_type", "hourly")
+        try:
+            PayType(pay_type)
+        except ValueError:
+            raise ValueError(f"Invalid pay_type: {pay_type}")
+        comp_id = new_id("comp_")
+        db.execute(
+            """
+            INSERT INTO compensations(
+                compensation_id, employment_id, person_id, pay_type, rate,
+                currency, frequency, effective_from, effective_to, recorded_at, recorded_by
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                comp_id, employment_id, person_id, pay_type, str(p["rate"]),
+                p.get("currency", "USD"), p.get("frequency", pay_type),
+                effective, None, cmd.created_at, cmd.actor_id,
+            ),
+        )
+        result["compensation_id"] = comp_id
+        result["created"].append("compensation")
+
+    # Optional work location
+    if p.get("state"):
+        loc_id = new_id("loc_")
+        db.execute(
+            """
+            INSERT INTO work_locations_v2(
+                location_id, employment_id, person_id, state, country, city,
+                effective_from, effective_to, recorded_at, recorded_by
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                loc_id, employment_id, person_id, p["state"],
+                p.get("country", "US"), p.get("city"),
+                effective, None, cmd.created_at, cmd.actor_id,
+            ),
+        )
+        result["location_id"] = loc_id
+        result["created"].append("work_location")
+
+    # Optional position + placement
+    if p.get("position_title"):
+        pos_id = new_id("pos_")
+        db.execute(
+            "INSERT INTO positions(position_id, title, job_code, description, created_at) VALUES (?,?,?,?,?)",
+            (pos_id, p["position_title"], p.get("job_code"), p.get("description"), cmd.created_at),
+        )
+        place_id = new_id("place_")
+        db.execute(
+            """
+            INSERT INTO placements(
+                placement_id, employment_id, person_id, position_id, org_unit_id,
+                reports_to_person_id, effective_from, effective_to, recorded_at, recorded_by
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                place_id, employment_id, person_id, pos_id, p.get("org_unit_id"),
+                p.get("reports_to_person_id"), effective, None, cmd.created_at, cmd.actor_id,
+            ),
+        )
+        result["position_id"] = pos_id
+        result["placement_id"] = place_id
+        result["created"].extend(["position", "placement"])
+
+    return result
+
+
+def terminate_employee(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """
+    Close the open employment version and record termination_date.
+    Does not delete history.
+    """
+    p = cmd.payload
+    _require(p, "person_id")
+
+    person_id = p["person_id"]
+    effective = _parse_date(cmd.effective_from or p.get("termination_date"), "effective_from")
+    if not effective:
+        raise ValueError("terminate_employee requires effective_from or payload.termination_date")
+
+    # Find current open employment
+    row = db.execute(
+        """
+        SELECT employment_id, status FROM employments
+        WHERE person_id = ? AND effective_to IS NULL
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (person_id,),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"No open employment found for person_id={person_id}")
+    if row["status"] == PersonStatus.TERMINATED.value:
+        raise ValueError("Employment is already terminated")
+
+    employment_id = row["employment_id"]
+
+    # Close current version
+    _close_open_version(db, "employments", "employment_id", person_id, effective, employment_id)
+
+    # Insert new terminated version
+    new_emp_id = new_id("emp_")
+    db.execute(
+        """
+        INSERT INTO employments(
+            employment_id, person_id, status, employment_type,
+            hire_date, termination_date, notes,
+            effective_from, effective_to, recorded_at, recorded_by
+        )
+        SELECT ?, person_id, ?, employment_type, hire_date, ?, ?,
+               ?, NULL, ?, ?
+        FROM employments WHERE employment_id = ?
+        """,
+        (
+            new_emp_id, PersonStatus.TERMINATED.value, effective, p.get("notes"),
+            effective, cmd.created_at, cmd.actor_id, employment_id,
+        ),
+    )
+
+    # Also close open compensation / placement / location versions
+    for table, id_col in [
+        ("compensations", "compensation_id"),
+        ("placements", "placement_id"),
+        ("work_locations_v2", "location_id"),
+    ]:
+        db.execute(
+            f"""
+            UPDATE {table}
+            SET effective_to = ?
+            WHERE person_id = ? AND effective_to IS NULL
+            """,
+            (effective, person_id),
+        )
+
+    return {
+        "person_id": person_id,
+        "employment_id": new_emp_id,
+        "previous_employment_id": employment_id,
+        "termination_date": effective,
+        "status": PersonStatus.TERMINATED.value,
+    }
+
+
+def update_compensation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """Close previous compensation version and open a new one."""
+    p = cmd.payload
+    _require(p, "person_id", "rate")
+
+    person_id = p["person_id"]
+    effective = _parse_date(cmd.effective_from, "effective_from")
+    if not effective:
+        raise ValueError("update_compensation requires effective_from")
+
+    pay_type = p.get("pay_type", "hourly")
+    try:
+        PayType(pay_type)
+    except ValueError:
+        raise ValueError(f"Invalid pay_type: {pay_type}")
+
+    # Find current open employment
+    emp = db.execute(
+        """
+        SELECT employment_id FROM employments
+        WHERE person_id = ? AND effective_to IS NULL AND status = ?
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (person_id, PersonStatus.ACTIVE.value),
+    ).fetchone()
+    if not emp:
+        raise ValueError(f"No active employment for person_id={person_id}")
+
+    employment_id = emp["employment_id"]
+
+    # Close previous open compensation
+    db.execute(
+        """
+        UPDATE compensations
+        SET effective_to = ?
+        WHERE person_id = ? AND effective_to IS NULL
+        """,
+        (effective, person_id),
+    )
+
+    comp_id = new_id("comp_")
+    db.execute(
+        """
+        INSERT INTO compensations(
+            compensation_id, employment_id, person_id, pay_type, rate,
+            currency, frequency, effective_from, effective_to, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            comp_id, employment_id, person_id, pay_type, str(p["rate"]),
+            p.get("currency", "USD"), p.get("frequency", pay_type),
+            effective, None, cmd.created_at, cmd.actor_id,
+        ),
+    )
+
+    return {
+        "person_id": person_id,
+        "employment_id": employment_id,
+        "compensation_id": comp_id,
+        "rate": str(p["rate"]),
+        "pay_type": pay_type,
+        "effective_from": effective,
+    }
+
+
+def update_work_location(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """Close previous location version and open a new one."""
+    p = cmd.payload
+    _require(p, "person_id", "state")
+
+    person_id = p["person_id"]
+    effective = _parse_date(cmd.effective_from, "effective_from")
+    if not effective:
+        raise ValueError("update_work_location requires effective_from")
+
+    emp = db.execute(
+        """
+        SELECT employment_id FROM employments
+        WHERE person_id = ? AND effective_to IS NULL
+        ORDER BY effective_from DESC LIMIT 1
+        """,
+        (person_id,),
+    ).fetchone()
+    if not emp:
+        raise ValueError(f"No open employment for person_id={person_id}")
+
+    employment_id = emp["employment_id"]
+
+    db.execute(
+        """
+        UPDATE work_locations_v2
+        SET effective_to = ?
+        WHERE person_id = ? AND effective_to IS NULL
+        """,
+        (effective, person_id),
+    )
+
+    loc_id = new_id("loc_")
+    db.execute(
+        """
+        INSERT INTO work_locations_v2(
+            location_id, employment_id, person_id, state, country, city,
+            effective_from, effective_to, recorded_at, recorded_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            loc_id, employment_id, person_id, p["state"],
+            p.get("country", "US"), p.get("city"),
+            effective, None, cmd.created_at, cmd.actor_id,
+        ),
+    )
+
+    return {
+        "person_id": person_id,
+        "location_id": loc_id,
+        "state": p["state"],
+        "effective_from": effective,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+HANDLERS = {
+    MutationOp.HIRE_EMPLOYEE: hire_employee,
+    MutationOp.TERMINATE_EMPLOYEE: terminate_employee,
+    MutationOp.UPDATE_COMPENSATION: update_compensation,
+    MutationOp.UPDATE_WORK_LOCATION: update_work_location,
+}
+
+
+def apply_mutation(db: sqlite3.Connection, cmd: MutationCommand) -> dict:
+    """
+    Dispatch to the correct handler.
+    Raises ValueError on validation failure.
+    """
+    handler = HANDLERS.get(cmd.op)
+    if handler is None:
+        raise ValueError(f"Operation not yet implemented: {cmd.op.value}")
+    return handler(db, cmd)

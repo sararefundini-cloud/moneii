@@ -2,6 +2,7 @@
 import csv, json, sqlite3, os, logging
 from contextlib import contextmanager
 import benefits, workflow, auth, hr_core, job_descriptions, performance, compensation_sources
+import command_queue, audit_log, reconciliation
 from http.cookies import SimpleCookie
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date, datetime, timezone
@@ -33,7 +34,8 @@ def session():
 
 HR, APPR = {'hr_staff', 'admin'}, {'approver', 'admin'}
 CAN = {'/api/requests/create': HR, '/api/requests/task': HR, '/api/requests/decide': APPR, '/api/findings/update': HR,
-       '/api/payroll/simulate': HR, '/api/benefits/create': HR, '/api/benefits/transition': APPR, '/api/hr/change': HR, '/api/exceptions/create': HR, '/api/exceptions/review': HR, '/api/performance/create': HR, '/api/performance/acknowledge': HR, '/api/performance/readiness': HR, '/api/jd/import': {'admin'}, '/api/jd/create': HR, '/api/jd/revise': HR, '/api/jd/approve': APPR, '/api/wages/import-oews': {'admin'}, '/api/wages/import-mwe': {'admin'}, '/api/wages/careeronestop': HR}
+       '/api/payroll/simulate': HR, '/api/benefits/create': HR, '/api/benefits/transition': APPR, '/api/hr/change': HR, '/api/exceptions/create': HR, '/api/exceptions/review': HR, '/api/performance/create': HR, '/api/performance/acknowledge': HR, '/api/performance/readiness': HR, '/api/jd/import': {'admin'}, '/api/jd/create': HR, '/api/jd/revise': HR, '/api/jd/approve': APPR, '/api/wages/import-oews': {'admin'}, '/api/wages/import-mwe': {'admin'}, '/api/wages/careeronestop': HR,
+       '/api/mutations': HR}
 ALLOWED_HOSTS = {'127.0.0.1:8765', 'localhost:8765'}
 ALLOWED_ORIGINS = {'http://127.0.0.1:8765', 'http://localhost:8765'}
 
@@ -68,6 +70,7 @@ def init_db():
                 ('DEMO-002','Jordan Sample','salary','78000.00',None),
                 ('DEMO-003','Taylor Test','hourly','21.50',None)])
         workflow.setup(db)
+        command_queue.setup(db)   # canonical mutation layer (additive)
         creds = auth.setup(db)
     return creds
 
@@ -206,6 +209,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM payroll_runs ORDER BY id DESC LIMIT 100')])
                 if path=='/api/events':
                     return self.respond(200,[dict(x) for x in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 200')])
+                if path=='/api/mutations/audit':
+                    return self.respond(200, audit_log.list_events(db, limit=200))
+                if path=='/api/mutations/pending':
+                    return self.respond(200, command_queue.list_pending(db))
+                if path=='/api/mutations/reconcile':
+                    return self.respond(200, reconciliation.run_reconciliation(db))
             return self.respond(404,{'error':'Not found'})
         if path not in ('/index.html','/app.js','/style.css'):
             return self.respond(404,{'error':'Not found'})
@@ -267,6 +276,12 @@ class Handler(BaseHTTPRequestHandler):
                     VALUES(?,?,?,?,?,?,?,?,?)''',(employee['id'],start,end,str(data.get('hours',0)),calc['gross'],calc['deductions'],calc['net'],calc['status'],datetime.now(timezone.utc).isoformat()))
                     audit(db,'payroll_simulation',str(cur.lastrowid),'Simulated only; '+calc['status'])
                     return self.respond(200,{'id':cur.lastrowid,**calc})
+                if path=='/api/mutations':
+                    # Force actor_id from session; never trust client identity
+                    data['actor_id'] = user['username']
+                    outcome = command_queue.submit(db, data, role=user['role'])
+                    status_code = {'applied': 200, 'pending': 202, 'duplicate': 200, 'rejected': 400}.get(outcome.get('status'), 400)
+                    return self.respond(status_code, outcome)
             return self.respond(404,{'error':'Not found'})
         except auth.AuthError as e:
             return self.respond(e.status,{'error':str(e)})

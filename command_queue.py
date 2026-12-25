@@ -1,0 +1,291 @@
+"""
+Command queue / single authority for Moneii mutations.
+
+All state-changing operations must go through `submit()`.
+
+Responsibilities:
+1. Parse & validate the incoming command envelope
+2. Check idempotency (operation_id already applied?)
+3. Check basic RBAC (role → allowed ops)
+4. Buffer dependent mutations if a referenced person/employment does not yet exist
+5. Apply the mutation via mutations.apply_mutation
+6. Write structured audit event(s)
+7. Flush any previously buffered commands that are now unblocked
+
+This keeps the fast path (validate → apply → audit) clean and deterministic.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any, Optional
+
+import audit_log
+import mutations
+from schema import (
+    MutationCommand,
+    MutationOp,
+    command_from_dict,
+    new_id,
+    to_dict,
+)
+
+
+# ---------------------------------------------------------------------------
+# Pending (dependency) buffer table
+# ---------------------------------------------------------------------------
+
+PENDING_DDL = """
+CREATE TABLE IF NOT EXISTS pending_commands (
+    operation_id    TEXT PRIMARY KEY,
+    op              TEXT NOT NULL,
+    actor_id        TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    effective_from  TEXT,
+    created_at      TEXT NOT NULL,
+    depends_on      TEXT,          -- person_id or employment_id that must exist
+    reason          TEXT
+);
+"""
+
+
+def setup(db: sqlite3.Connection) -> None:
+    """Ensure mutation tables + audit + pending buffer exist."""
+    mutations.setup(db)
+    audit_log.setup(db)
+    db.executescript(PENDING_DDL)
+
+
+# ---------------------------------------------------------------------------
+# Simple RBAC map (extends the existing role model)
+# ---------------------------------------------------------------------------
+
+# Roles that may perform each operation
+ALLOWED_ROLES: dict[MutationOp, set[str]] = {
+    MutationOp.HIRE_EMPLOYEE: {"hr_staff", "admin"},
+    MutationOp.TERMINATE_EMPLOYEE: {"hr_staff", "admin"},
+    MutationOp.REHIRE_EMPLOYEE: {"hr_staff", "admin"},
+    MutationOp.TRANSFER_POSITION: {"hr_staff", "admin"},
+    MutationOp.UPDATE_COMPENSATION: {"hr_staff", "admin"},
+    MutationOp.UPDATE_WORK_LOCATION: {"hr_staff", "admin"},
+    MutationOp.ENROLL_BENEFIT: {"hr_staff", "admin"},
+    MutationOp.CHANGE_BENEFIT: {"hr_staff", "admin"},
+    MutationOp.RECORD_TIME: {"hr_staff", "admin"},
+    MutationOp.SET_REPORTS_TO: {"hr_staff", "admin"},
+    MutationOp.CREATE_POSITION: {"admin"},
+    MutationOp.CREATE_ORG_UNIT: {"admin"},
+}
+
+
+def _check_rbac(cmd: MutationCommand, role: str) -> None:
+    allowed = ALLOWED_ROLES.get(cmd.op, set())
+    if role not in allowed and role != "admin":
+        raise PermissionError(
+            f"Role '{role}' is not allowed to perform '{cmd.op.value}'"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Dependency helpers
+# ---------------------------------------------------------------------------
+
+def _person_exists(db: sqlite3.Connection, person_id: str) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM persons WHERE person_id = ? LIMIT 1", (person_id,)
+    ).fetchone()
+    return row is not None
+
+
+def _resolve_dependency(cmd: MutationCommand) -> Optional[str]:
+    """
+    Return a person_id that must already exist, or None if no dependency.
+    """
+    p = cmd.payload
+    if cmd.op in (
+        MutationOp.TERMINATE_EMPLOYEE,
+        MutationOp.UPDATE_COMPENSATION,
+        MutationOp.UPDATE_WORK_LOCATION,
+        MutationOp.TRANSFER_POSITION,
+        MutationOp.ENROLL_BENEFIT,
+        MutationOp.SET_REPORTS_TO,
+    ):
+        return p.get("person_id")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Core submit path
+# ---------------------------------------------------------------------------
+
+def submit(
+    db: sqlite3.Connection,
+    raw: dict,
+    *,
+    role: str = "hr_staff",
+) -> dict:
+    """
+    Single entry point for every mutation.
+
+    Returns a result dict:
+    {
+        "status": "applied" | "pending" | "duplicate" | "rejected",
+        "operation_id": "...",
+        "result": {...}          # only when applied
+        "events": [...]          # audit events written
+        "error": "..."           # only when rejected
+    }
+    """
+    try:
+        cmd = command_from_dict(raw)
+    except ValueError as e:
+        return {
+            "status": "rejected",
+            "operation_id": raw.get("operation_id"),
+            "error": str(e),
+        }
+
+    # 1. Fast-path idempotency check (optimistic)
+    if audit_log.already_applied(db, cmd.operation_id):
+        existing = audit_log.get_by_operation(db, cmd.operation_id)
+        return {
+            "status": "duplicate",
+            "operation_id": cmd.operation_id,
+            "events": existing,
+            "detail": "operation_id already applied; no changes made",
+        }
+
+    # 2. RBAC
+    try:
+        _check_rbac(cmd, role)
+    except PermissionError as e:
+        return {
+            "status": "rejected",
+            "operation_id": cmd.operation_id,
+            "error": str(e),
+        }
+
+    # 3. Dependency check → buffer if needed
+    depends_on = _resolve_dependency(cmd)
+    if depends_on and not _person_exists(db, depends_on):
+        db.execute(
+            """
+            INSERT OR REPLACE INTO pending_commands(
+                operation_id, op, actor_id, payload_json,
+                effective_from, created_at, depends_on, reason
+            ) VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (
+                cmd.operation_id,
+                cmd.op.value,
+                cmd.actor_id,
+                json.dumps(cmd.payload),
+                cmd.effective_from,
+                cmd.created_at,
+                depends_on,
+                f"Waiting for person_id={depends_on}",
+            ),
+        )
+        return {
+            "status": "pending",
+            "operation_id": cmd.operation_id,
+            "depends_on": depends_on,
+            "detail": f"Buffered until person_id={depends_on} exists",
+        }
+
+    # 4. Claim operation_id (UNIQUE constraint) + apply + audit
+    #    Must happen in the same transaction so a failed mutation
+    #    rolls back the claim and concurrent requests cannot both succeed.
+    try:
+        audit_log.claim_operation(
+            db,
+            operation_id=cmd.operation_id,
+            op=cmd.op.value,
+            actor_id=cmd.actor_id,
+        )
+    except sqlite3.IntegrityError:
+        # Race: another request claimed the same operation_id first
+        existing = audit_log.get_by_operation(db, cmd.operation_id)
+        return {
+            "status": "duplicate",
+            "operation_id": cmd.operation_id,
+            "events": existing,
+            "detail": "operation_id already applied (lost race); no changes made",
+        }
+
+    try:
+        result = mutations.apply_mutation(db, cmd)
+    except ValueError as e:
+        # Mutation failed after claim — caller’s transaction must roll back
+        # so the operation_id is not left claimed without a successful change.
+        raise
+
+    entity_type = "person"
+    entity_id = result.get("person_id") or result.get("employment_id") or "unknown"
+    event = audit_log.append(
+        db,
+        command=cmd,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        after=result,
+        detail=f"{cmd.op.value} applied",
+        effective_date=cmd.effective_from,
+    )
+
+    # 5. Flush any pending commands unblocked by this hire
+    flushed = []
+    if cmd.op == MutationOp.HIRE_EMPLOYEE and result.get("person_id"):
+        flushed = _flush_pending(db, result["person_id"], role=role)
+
+    return {
+        "status": "applied",
+        "operation_id": cmd.operation_id,
+        "result": result,
+        "events": [to_dict(event)],
+        "flushed": flushed,
+    }
+
+
+def _flush_pending(
+    db: sqlite3.Connection,
+    person_id: str,
+    *,
+    role: str,
+) -> list[dict]:
+    """
+    Re-submit any buffered commands that were waiting on this person_id.
+    """
+    rows = db.execute(
+        "SELECT * FROM pending_commands WHERE depends_on = ?",
+        (person_id,),
+    ).fetchall()
+
+    results = []
+    for row in rows:
+        raw = {
+            "operation_id": row["operation_id"],
+            "op": row["op"],
+            "actor_id": row["actor_id"],
+            "payload": json.loads(row["payload_json"]),
+            "effective_from": row["effective_from"],
+        }
+        # Remove from pending first so a failure does not loop forever
+        db.execute(
+            "DELETE FROM pending_commands WHERE operation_id = ?",
+            (row["operation_id"],),
+        )
+        outcome = submit(db, raw, role=role)
+        results.append(outcome)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Convenience read helpers
+# ---------------------------------------------------------------------------
+
+def list_pending(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute(
+        "SELECT * FROM pending_commands ORDER BY created_at"
+    ).fetchall()
+    return [dict(r) for r in rows]
