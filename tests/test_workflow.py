@@ -13,6 +13,24 @@ class WorkflowTests(unittest.TestCase):
     def make(self, text, who='Pat'): return w.create(self.db, {'text': text, 'requester': who})
     def state(self, eid='D2'): return [e for e in w.employees(self.db) if e['id'] == eid][0]
 
+    def test_termination_with_leave_on_record_is_flagged(self):
+        self.make('Jordan Sample paternity leave starts 2026-05-02')
+        self.make('Jordan Sample terminated 2026-05-01')
+        self.assertIn('LEGAL REVIEW', w.list_requests(self.db)[0]['tasks'][2]['title'])
+    def test_termination_without_leave_is_not_flagged(self):
+        self.make('Jordan Sample terminated 2026-05-01')
+        self.assertNotIn('LEGAL REVIEW', w.list_requests(self.db)[0]['tasks'][0]['title'])
+    def test_termination_blocked_until_two_different_people_sign_off(self):
+        r = self.make('Jordan Sample terminated 2026-05-01')
+        ok = {'id': r['id'], 'decision': 'approve', 'approver': 'Sam'}
+        with self.assertRaises(ValueError): w.decide(self.db, ok)
+        a, b = [t['id'] for t in w.list_requests(self.db)[0]['tasks'][:2]]
+        with self.assertRaises(ValueError): w.complete_task(self.db, {'id': a}, 'Pat')
+        w.complete_task(self.db, {'id': a}, 'admin')
+        with self.assertRaises(ValueError): w.complete_task(self.db, {'id': b}, 'admin')
+        w.complete_task(self.db, {'id': b}, 'sam')
+        w.decide(self.db, ok)
+        self.assertEqual(self.state()['termination_date'], '2026-05-01')
     def test_relocation_proposes_tasks_but_changes_nothing(self):
         r = self.make('Jordan Sample moved to Ohio')
         self.assertEqual(r['status'], 'Pending approval')
@@ -36,6 +54,7 @@ class WorkflowTests(unittest.TestCase):
     def test_termination_needs_date_then_applies(self):
         self.assertEqual(self.make('Jordan Sample resigned')['status'], 'Needs clarification')
         r = self.make('Jordan Sample resigned, last day 2026-05-01')
+        for t, who in zip(w.list_requests(self.db)[0]['tasks'][:2], ('admin', 'sam')): w.complete_task(self.db, {'id': t['id']}, who)
         w.decide(self.db, {'id': r['id'], 'decision': 'approve', 'approver': 'Sam'})
         self.assertEqual(self.state()['termination_date'], '2026-05-01')
     def test_reject_cancels_tasks_and_changes_nothing(self):
