@@ -57,6 +57,7 @@ def init_db():
           FOREIGN KEY(employee_id) REFERENCES employees(id));
         ''')
         benefits.setup(db)
+        performance.setup(db)
         job_descriptions.setup(db)
         compensation_sources.setup(db)
         if db.execute('SELECT count(*) FROM findings').fetchone()[0] == 0:
@@ -70,6 +71,7 @@ def init_db():
                 ('DEMO-002','Jordan Sample','salary','78000.00',None),
                 ('DEMO-003','Taylor Test','hourly','21.50',None)])
         workflow.setup(db)
+        hr_core.setup(db)
         command_queue.setup(db)   # canonical mutation layer (additive)
         creds = auth.setup(db)
     return creds
@@ -243,6 +245,26 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200,{'ok':True},{'Set-Cookie':'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
                 if path in CAN and user['role'] not in CAN[path]: return self.respond(403,{'error':'Your role cannot do this'})
                 data.update({'requester':user['username'],'approver':user['username'],'reviewer':user['username']})  # identity from the session, never the client
+                actor=user['username']
+                saves={
+                    '/api/hr/change': lambda: {'id':hr_core.change_employee(db,data,actor)},
+                    '/api/exceptions/create': lambda: {'id':hr_core.create_exception(db,data,actor)},
+                    '/api/exceptions/review': lambda: {'id':hr_core.review_exception(db,data,actor)},
+                    '/api/jd/import': lambda: {'imported':job_descriptions.import_onet(db,data.get('csv'),actor)},
+                    '/api/jd/create': lambda: {'id':job_descriptions.draft(db,data,actor)},
+                    '/api/jd/revise': lambda: {'version':job_descriptions.revise(db,data,actor)},
+                    '/api/jd/approve': lambda: {'id':job_descriptions.approve(db,data,actor)},
+                    '/api/wages/import-oews': lambda: {'imported':compensation_sources.import_oews(db,data.get('csv'),data.get('year'))},
+                    '/api/wages/import-mwe': lambda: {'imported':compensation_sources.import_mwe(db,data.get('csv'),data.get('year'))},
+                    '/api/wages/careeronestop': lambda: compensation_sources.careeronestop_lookup(data.get('keyword'),data.get('location')),
+                    '/api/performance/create': lambda: {'id':performance.record(db,data,actor)},
+                    '/api/performance/acknowledge': lambda: {'id':performance.acknowledge(db,data,actor)},
+                    '/api/performance/readiness': lambda: performance.readiness(db,data,actor),
+                }
+                if path in saves:
+                    result=saves[path]()
+                    audit(db,path[5:].replace('/','_'),str(result.get('id','')),f'By {actor}')
+                    return self.respond(200,result)
                 if path=='/api/benefits/create':
                     case_id=benefits.create(db,data)
                     audit(db,'benefit_case_created',str(case_id),'Benefits request received')

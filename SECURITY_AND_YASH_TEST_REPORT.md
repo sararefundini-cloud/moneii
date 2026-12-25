@@ -1,5 +1,7 @@
 # MONEII HRIS v4 | Security review and evidence-based testing
 
+> Snapshot of version 4. Later versions changed some of these areas (see README); the findings below have not been re-verified.
+
 **Scope:** local synthetic-data prototype, Python standard library, SQLite, supplied v4 code. This is not a certification, legal review, or penetration test.
 
 ## Test evidence

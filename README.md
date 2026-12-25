@@ -1,44 +1,31 @@
-# Project HRIS: Local Starter (working name: Moneii)
+# Moneii: a local HRIS prototype
 
-**This is a development demonstration, NOT an operational or secure payroll service.** It does not calculate payroll taxes, transmit wages, verify legal overtime, implement authentication, or protect audit logs against tampering. Use fictional data only. Never expose the server beyond your own computer.
+A portfolio project exploring HR workflows: audit findings review, approvals with separation of duties, benefits exceptions, employee history, job descriptions and wage reference data. Python standard library and SQLite. All people and data are fictional.
 
-## What is included
-- A local Python standard-library HTTP server and SQLite database.
-- The **69 real audit findings** from Sara's fictional Lindenmoor Tableau CSV (`data/audit_findings.csv`). These are imported findings, not independently detected violations.
-- Filters, detail review, status and notes stored in SQLite, and a basic event history.
-- Three clearly fictional employees, gross-pay simulations, flat demo deductions, and post-termination **review flags**. A post-termination payment is not necessarily an overpayment.
-- Automated tests and an Agile one-day iteration backlog.
+**Not for real use.** It is not a payroll service or a secure production system.
 
-## Run it (Windows, Mac, Linux)
-1. Install Python 3.12 or newer from python.org.
-2. Extract this ZIP to a folder you control.
-3. Open a terminal in the `moneii_starter` folder.
-4. Run `python app.py` (on some Windows installations use `py app.py`).
-5. Open **http://127.0.0.1:8765** in your browser.
-6. Stop the server with Ctrl+C.
+## Run it
+1. Install Python 3.12 or newer.
+2. Download this repository and open a terminal in its folder.
+3. Run `python app.py`, then open http://127.0.0.1:8765
+4. Sign in with a demo account. Passwords are printed in the terminal on first run.
 
-No external Python packages or internet access are needed. Data changes are stored in `data/demo.sqlite3`, created on first run. Delete that file while the server is stopped to reset the demo. The CSV seed is preserved.
+To reset, stop the server and delete `data/demo.sqlite3`.
 
-## Run tests
+## Try the main workflow
+As `pat`, create the life event "Jordan Sample moved to Ohio effective 2026-04-01". Sign in as `sam` and approve it. The work location changes and the approval is logged.
+
+## Tests
 `python -m unittest discover -s tests -v`
 
-## Important boundaries
-- No authentication, authorization, tenant separation, encryption-at-rest, immutable audit logs, or CSRF protection. Local loopback binding is a development convenience, **not production security**.
-- No federal/Indiana tax engine, benefit deductions, direct deposit, W-2s, or compliance guarantee.
-- Hourly example assumes a **single 40-hour workweek** with a 1.5x overtime multiplier; salary example uses 26 equal periods. Neither is a complete payroll rules engine.
-- Flat deductions are illustrative and **not** statutory tax withholding. The displayed remainder is not legally computed net pay.
-- A finding marked Resolved is only a workflow status; the underlying employee source record is not changed or revalidated.
-- The source CSV includes suggested fixes that must be reviewed rather than automatically applied.
-- Avoid entering actual employee data or private information.
+## Known limitations
+- Demo sign-in and roles only: no HTTPS, MFA or password reset.
+- Single company, with no tenant isolation. The audit log is editable SQLite.
+- Payroll is illustrative: no tax engine, deductions or direct deposit.
+- Benefits approvals do not verify evidence or determine legal eligibility.
+- The 69 audit findings are imported from a fictional Lindenmoor Tableau dataset, not detected by this app.
 
-## Future architecture
-Move to authenticated backend and role/tenant authorization, protected event logs, verified jurisdiction-specific rule engine, effective-dated HR master data, secure integrations, and independent security review before any live use.
-
-See `AGILE_PLAN.md` for the backlog and acceptance criteria.
-
-
-## Benefits Exception Compliance prototype
-Open the **Benefits Exceptions** tab. Create a fictional late enrollment request, review it, and inspect its decision history. Approval requires an authority reference and evidence reference, but **the software does not verify either, does not authenticate reviewers, and does not determine legal eligibility**. Do not use this for real employee decisions or production data. Case history is ordinary local SQLite data and can be altered by anyone with database access.
+See `AGILE_PLAN.md` for the backlog and `SECURITY_AND_YASH_TEST_REPORT.md` for the security review.
 
 ## Version 2.1 debugging pass
 Fixed: non-numeric hours and non-text employee IDs crashed the request handler with no response; a negative `Content-Length` hung the server; any website could write to the local server (added Host/Origin checks and a JSON Content-Type requirement); connections were never closed; closed benefit cases could be silently reopened via Appealed → Open; multi-week hourly periods and non-14-day salary periods produced unflagged, misleading gross pay (now flagged "Review required"). Benefit review audit events now record the new status. 14 regression tests added in `tests/test_regressions.py`.
