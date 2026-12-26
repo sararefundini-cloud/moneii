@@ -2,7 +2,7 @@
 import csv, io, ipaddress, json, sqlite3, os, logging
 from contextlib import contextmanager
 import benefits, workflow, auth, hr_core, job_descriptions, performance, compensation_sources
-import activity, command_queue, audit_log, reconciliation
+import jd_check, activity, command_queue, audit_log, reconciliation
 from http.cookies import SimpleCookie
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date, datetime, timezone
@@ -38,7 +38,7 @@ def session():
 
 
 HR, APPR = {'hr_staff', 'admin'}, {'approver', 'admin'}
-CAN = {'/api/requests/create': HR, '/api/requests/task': HR | APPR, '/api/requests/decide': APPR, '/api/findings/update': HR,
+CAN = {'/api/requests/create': HR, '/api/requests/task': HR | APPR, '/api/requests/jd-review': APPR, '/api/requests/decide': APPR, '/api/findings/update': HR,
        '/api/payroll/simulate': HR, '/api/benefits/create': HR, '/api/benefits/transition': APPR, '/api/hr/change': HR, '/api/exceptions/create': HR, '/api/exceptions/review': HR, '/api/performance/create': HR, '/api/performance/acknowledge': HR, '/api/performance/readiness': HR, '/api/jd/import': {'admin'}, '/api/jd/create': HR, '/api/jd/revise': HR, '/api/jd/approve': APPR, '/api/wages/import-oews': {'admin'}, '/api/wages/import-mwe': {'admin'}, '/api/wages/careeronestop': HR,
        '/api/mutations': HR}
 ALLOWED_HOSTS = {'127.0.0.1:8765', 'localhost:8765'}
@@ -454,7 +454,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200,{'id':case_id,'ok':True})
                 if path=='/api/requests/create':
                     return self.respond(201,workflow.create(db,data))
+                if path=='/api/requests/jd-review':
+                    rid=jd_check.record(db,data,user['username'])
+                    audit(db,'jd_review',str(rid),f"Job description confirmed by {user['username']}")
+                    return self.respond(200,{'id':rid,'ok':True})
                 if path=='/api/requests/decide':
+                    if data.get('decision')=='approve':
+                        jd_check.require(db,int(data.get('id') or 0))
                     before=activity.states(db)
                     rid=workflow.decide(db,data)
                     activity.record_hire(

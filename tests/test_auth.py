@@ -409,6 +409,12 @@ class AuthTests(unittest.TestCase):
             pat,
         )
         self.assertEqual(status, 201)
+        admin = self.as_('admin')
+        job = {'job_title': 'Specialist', 'department': 'HR', 'summary': 's', 'duties': 'd', 'qualifications': 'q'}
+        job_id = call('POST', '/api/jd/create', job, pat)[2]['id']
+        self.assertEqual(call('POST', '/api/jd/approve', {'id': job_id}, admin)[0], 200)
+        review = {'id': created['id'], 'job_id': job_id}
+        self.assertEqual(call('POST', '/api/requests/jd-review', review, sam)[0], 200)
         self.assertEqual(
             call(
                 'POST',
