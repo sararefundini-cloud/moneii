@@ -1,5 +1,5 @@
 """
-Org graph for Moneii: reporting lines + cycle prevention.
+Org graph for Gerah: reporting lines + cycle prevention.
 
 A person may report to at most one manager at any point in time.
 The relationship is effective-dated (via the placements table).

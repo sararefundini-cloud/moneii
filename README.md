@@ -1,8 +1,8 @@
-# Moneii
+# Gerah
 
 **An HRIS data-control engine for high-risk workforce changes.**
 
-Moneii focuses on the integrity checks that should happen before HR events change employee state—not on being another broad CRUD suite. Its canonical mutation path applies tenant, job-description, level-fit, and leave/termination controls, then records effective-dated state and audit context.
+Gerah focuses on the integrity checks that should happen before HR events change employee state—not on being another broad CRUD suite. Its canonical mutation path applies tenant, job-description, level-fit, and leave/termination controls, then records effective-dated state and audit context.
 
 This is a local Python/SQLite prototype built and tested with fictional data. It is not a production HRIS, payroll system, or source of legal or employment advice.
 
@@ -15,7 +15,7 @@ Anonymized enterprise HRIS failure patterns point to a gap between recording an 
 - **Role evolution without baseline corruption:** responsibilities change over time, but the original job description still needs to remain intact as a reference point.
 - **Leave/termination collisions:** a termination date overlaps scheduled leave, creating a risk of wage clawbacks and downstream correction work.
 
-These are anonymized problem patterns represented with synthetic test data, not claims about any named employer. Moneii makes the relevant checks explicit in the write path and requires a reason when a supported override is used.
+These are anonymized problem patterns represented with synthetic test data, not claims about any named employer. Gerah makes the relevant checks explicit in the write path and requires a reason when a supported override is used.
 
 ## Write-Path Overview
 
@@ -40,11 +40,11 @@ flowchart LR
 
 Supported overrides do not erase the policy finding: the reason and overridden checks or conflicts are included in the resulting mutation and its audit context.
 
-## Typical HR CRUD Suite vs. Moneii
+## Typical HR CRUD Suite vs. Gerah
 
 This is a contrast in product focus, not a feature-by-feature claim about every HRIS vendor.
 
-| Dimension | Typical CRUD-first HR suite | Moneii |
+| Dimension | Typical CRUD-first HR suite | Gerah |
 |---|---|---|
 | Focus | Broad employee-record workflows and data entry. | Controls around whether high-risk HR changes should be applied. |
 | Stale JD protection | Often depends on process reminders or manual review. | Checks review status and, for compensation changes, review age before applying relevant writes. |
@@ -79,4 +79,4 @@ python -m unittest discover -s tests -v
 
 ## Prototype Boundaries
 
-Moneii is not production-ready. Tenant isolation is implemented for canonical mutations, while legacy workflows and records are not fully tenant-scoped. Authentication and the SQLite audit log are demo-grade; the audit log is not externally protected or tamper-proof. Payroll and benefits features are illustrative and do not determine pay, eligibility, or legal compliance.
+Gerah is not production-ready. Tenant isolation is implemented for canonical mutations, while legacy workflows and records are not fully tenant-scoped. Authentication and the SQLite audit log are demo-grade; the audit log is not externally protected or tamper-proof. Payroll and benefits features are illustrative and do not determine pay, eligibility, or legal compliance.

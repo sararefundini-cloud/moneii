@@ -1,5 +1,5 @@
 """
-Append-only structured audit log for Moneii.
+Append-only structured audit log for Gerah.
 
 Every accepted mutation writes one AuditEvent.
 The log is the source of truth for "what changed and when".

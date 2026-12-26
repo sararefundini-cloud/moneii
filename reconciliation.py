@@ -1,5 +1,5 @@
 """
-Slow-path reconciliation for Moneii.
+Slow-path reconciliation for Gerah.
 
 Runs offline / on a schedule (or on demand) to detect:
 - Overlapping effective-dated records

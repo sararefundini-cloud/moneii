@@ -1,5 +1,5 @@
 """
-Command queue / single authority for Moneii mutations.
+Command queue / single authority for Gerah mutations.
 
 All state-changing operations must go through `submit()`.
 

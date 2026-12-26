@@ -1,4 +1,4 @@
-# MONEII HRIS v4 | Security review and evidence-based testing
+# GERAH HRIS v4 | Security review and evidence-based testing
 
 > Snapshot of version 4. Later versions changed some of these areas (see README); the findings below have not been re-verified.
 

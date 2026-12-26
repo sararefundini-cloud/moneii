@@ -1,5 +1,5 @@
 """
-Canonical effective-dated HRIS data model for Moneii.
+Canonical effective-dated HRIS data model for Gerah.
 
 This module defines the strict entity shapes and helpers used by the
 mutation protocol, command queue, and audit log.

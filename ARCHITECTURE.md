@@ -1,4 +1,4 @@
-# Moneii Architecture (Canonical Mutation Layer)
+# Gerah Architecture (Canonical Mutation Layer)
 
 **Status:** Additive layer on top of the existing local demo.  
 **Schema version:** 1.0  

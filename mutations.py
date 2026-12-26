@@ -1,5 +1,5 @@
 """
-Mutation protocol for Moneii.
+Mutation protocol for Gerah.
 
 Each function validates a specific operation, applies the state change
 to the effective-dated tables, and returns the entities that were

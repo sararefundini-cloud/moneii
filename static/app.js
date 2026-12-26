@@ -17,7 +17,7 @@ async function loadActivity(){const rows=await api('/api/activity');$('alist').r
 document.querySelector('[data-tab="activity"]').addEventListener('click',()=>loadActivity().catch(showError));
 async function exportAuditCsv(){const response=await fetch('/api/audit/export',{credentials:'same-origin'});if(!response.ok)throw Error(`Audit export failed (${response.status})`);const url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download='audit-events.csv';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),0)}
 $('auditExport').addEventListener('click',()=>exportAuditCsv().catch(showError));
-async function boot(){await Promise.all(me.role==='approver'?[loadFindings()]:[loadFindings(),loadPayroll()])}
+async function boot(){await Promise.all([loadFindings(),loadControlFindings(),...(me.role==='approver'?[]:[loadPayroll()])])}
 
 async function loadBenefits(){const cases=await api('/api/benefits/cases'), events=await api('/api/benefits/events');$('bcases').replaceChildren();cases.forEach(c=>{$('bcases').append(text('p',`#${c.id} | ${c.employee_ref} | ${c.reason} | ${c.plan_name} | ${c.status} | ${c.requested_action}`))});$('bevents').replaceChildren();events.forEach(e=>{$('bevents').append(text('p',`Case #${e.case_id} | ${e.at} | ${e.previous_status||'New'} → ${e.status} | ${e.reviewer} | ${e.rationale} | Authority: ${e.authority||'Not supplied'} | Evidence: ${e.evidence_reference||'Not supplied'}`))})}
 $('benefitform').addEventListener('submit',async e=>{e.preventDefault();try{const x=await api('/api/benefits/create',{employee_ref:$('bemployee').value,reason:$('breason').value,plan_name:$('bplan').value,requested_action:$('baction').value,explanation:$('bexplanation').value});$('bmessage').textContent=`Case #${x.id} created`;await loadBenefits()}catch(err){$('bmessage').textContent=err.message}});
@@ -63,3 +63,50 @@ $('sourceform').addEventListener('submit',async e=>{e.preventDefault();try{const
 $('jdform').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('/api/jd/create',{occupation_code:$('jdcode').value,job_title:$('jdtitle').value,department:$('jddept').value,summary:$('jdsummary').value,duties:$('jdduties').value,qualifications:$('jdquals').value});$('jdmsg').textContent=`Draft #${r.id} created`;await loadMarket()}catch(err){$('jdmsg').textContent=err.message}});
 $('cosform').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('/api/wages/careeronestop',{keyword:$('cosoccupation').value,location:$('coslocation').value});$('cosresult').textContent=JSON.stringify(r,null,2).slice(0,5000)}catch(err){$('cosresult').textContent=err.message}});
 document.querySelector('[data-tab="market"]').addEventListener('click',()=>loadMarket().catch(showError));
+
+const seededControlFindings=[
+{id:'seed-level-fit',status:'blocked',source:'Seeded demo scenario',title:'Junior-level hire linked to a senior JD',policy:'JD_LEVEL_MISMATCH',detected:'Requested hire level: Junior (L1). Reviewed job description level: Senior (L5).',resolution:'Correct the job-to-level mapping or update the reviewed job description, then resubmit the hire.',override:'If an exception is approved, set jd_gate_override and provide a non-empty override_reason.'},
+{id:'seed-stale-jd',status:'blocked',source:'Seeded demo scenario',title:'Compensation change linked to a stale JD',policy:'JD_REVIEW_REQUIRED',detected:`update_compensation references a JD last reviewed ${new Date(Date.now()-400*86400000).toISOString().slice(0,10)} (more than 365 days ago).`,resolution:'Complete and record a current review for the matching JD before applying the compensation change.',override:'A permitted exception must explicitly set jd_gate_override and include a non-empty override_reason.'},
+{id:'seed-leave-conflict',status:'blocked',source:'Seeded demo scenario',title:'Termination overlaps scheduled leave',policy:'scheduled_leave_conflict',detected:'Termination effective date: 2026-05-10. Scheduled leave: 2026-05-03–2026-05-14 (scheduled).',resolution:'Confirm the effective date and leave record, then correct the conflicting dates before resubmitting.',override:'If policy permits proceeding, set leave_conflict_override and provide a non-empty override_reason.'},
+{id:'seed-role-evolution',status:'passed',source:'Seeded demo scenario',title:'Role evolution preserved the baseline JD',policy:'Role-evolution versioning',detected:'The role-evolution mutation points to jd_version 2 while the baseline template remains unchanged at version 1.',resolution:'No corrective action. Review the version history when confirming the updated role.'}
+];
+let liveControlFindings=[];
+function auditFinding(event){
+const after=event.after||{},roleVersion=after.role_evolution_version,overrideReason=after.jd_gate?.jd_gate_override?.reason;
+return{id:`audit-${event.event_id}`,status:'passed',source:'Live mutation audit',title:roleVersion?`Role evolution recorded · version ${roleVersion}`:`${event.op.replaceAll('_',' ')} applied`,policy:after.jd_gate?'JD review gate passed':'Canonical mutation applied',detected:`Operation ${event.operation_id} was applied for ${event.entity_type} ${event.entity_id}${event.effective_date?` effective ${event.effective_date}`:''}.`,resolution:'No corrective action. Review the recorded mutation and effective-dated state if follow-up is needed.',overrideReason,event};
+}
+function setupIntegrityCenter(){
+const section=$('integrity'),dashboard=document.createElement('div');dashboard.className='control-dashboard';
+const metrics=document.createElement('div');metrics.className='control-metrics';
+[['blocked','Critical (Blocked)'],['review','Review Needed'],['passed','Passed']].forEach(([status,label])=>{const card=document.createElement('div');card.className=`control-metric ${status}`;const count=document.createElement('b'),caption=document.createElement('span');count.dataset.count=status;caption.textContent=label;card.append(count,caption);metrics.append(card)});
+const heading=document.createElement('div');heading.className='control-heading';const title=document.createElement('h2');title.textContent='Write-path control findings';const subtitle=document.createElement('p');subtitle.className='hint';subtitle.textContent='Seeded scenarios demonstrate policy outcomes; live entries come from your tenant-scoped mutation audit.';heading.append(title,subtitle);
+const layout=document.createElement('div');layout.className='control-layout';const list=document.createElement('div');list.className='control-list';list.setAttribute('aria-label','Control findings');const detail=document.createElement('article');detail.className='panel control-detail';detail.hidden=true;detail.setAttribute('aria-live','polite');layout.append(list,detail);
+const message=document.createElement('p');message.className='control-message hint';message.setAttribute('role','status');message.setAttribute('aria-live','polite');
+dashboard.append(metrics,heading,layout,message);section.prepend(dashboard);dashboard._metrics=metrics;dashboard._list=list;dashboard._detail=detail;dashboard._message=message;renderControlFindings();
+}
+function renderControlDetail(finding){
+const detail=document.querySelector('.control-detail');detail.hidden=false;detail.replaceChildren();
+const heading=document.createElement('h2');heading.textContent=finding.status==='blocked'?'Why was this blocked?':'Control finding details';detail.append(heading);
+const intro=document.createElement('p');intro.className='control-detail-intro';intro.textContent=finding.status==='passed'?'This control passed; no policy block was raised.':finding.status==='review'?'This item needs review before the HR change proceeds.':'The write path blocked this change before applying it.';detail.append(intro);
+const fields=[['Status',finding.status==='blocked'?'Critical · Blocked':finding.status==='review'?'Review Needed':'Passed'],['Source',finding.source],['Policy rule',finding.policy],['Specific finding',finding.detected],['Recommended resolution',finding.resolution]];
+if(finding.override)fields.push(['Override option',finding.override]);
+if(finding.event)fields.push(['Actor',finding.event.actor_id],['Recorded',finding.event.recorded_at]);
+if(finding.overrideReason)fields.push(['Audit override reason',finding.overrideReason]);
+const dl=document.createElement('dl');dl.className='control-detail-grid';fields.forEach(([label,value])=>{const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value||'Not recorded';dl.append(dt,dd)});detail.append(dl);
+if(finding.event){const label=document.createElement('h3'),snapshot=document.createElement('pre');label.textContent='Applied state snapshot';snapshot.className='control-snapshot';snapshot.textContent=JSON.stringify(finding.event.after,null,2);detail.append(label,snapshot)}
+}
+function renderControlFindings(){
+const dashboard=document.querySelector('.control-dashboard');if(!dashboard)return;
+const findings=[...seededControlFindings,...liveControlFindings],counts={blocked:0,review:0,passed:0};findings.forEach(item=>{if(counts[item.status]!==undefined)counts[item.status]++});
+dashboard._metrics.querySelectorAll('[data-count]').forEach(node=>{node.textContent=counts[node.dataset.count]});
+dashboard._list.replaceChildren();if(!findings.length){dashboard._list.append(text('p','No control findings or applied mutation events yet.'));return}
+findings.forEach((finding,index)=>{const button=document.createElement('button');button.type='button';button.className='control-finding';button.setAttribute('aria-pressed','false');const header=document.createElement('span');header.className='control-finding-header';const badge=text('span',finding.status==='blocked'?'Blocked':finding.status==='review'?'Review Needed':'Passed',`control-badge ${finding.status}`);const source=text('span',finding.source,'control-source');header.append(badge,source);const title=text('strong',finding.title);const summary=text('span',finding.detected,'control-summary');button.append(header,title,summary);button.addEventListener('click',()=>{dashboard._list.querySelectorAll('.control-finding').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));renderControlDetail(finding);if(index>=seededControlFindings.length)dashboard._detail.scrollIntoView({block:'nearest',behavior:'smooth'})});dashboard._list.append(button)});
+dashboard._message.textContent=`${seededControlFindings.length} seeded scenarios · ${liveControlFindings.length} live applied mutation${liveControlFindings.length===1?'':'s'} in this tenant`;
+}
+async function loadControlFindings(){
+const dashboard=document.querySelector('.control-dashboard');if(!dashboard)return;
+try{const events=await api('/api/mutations/audit');liveControlFindings=events.map(auditFinding);dashboard._message.classList.remove('control-error');renderControlFindings()}
+catch(error){dashboard._message.textContent=`Could not load live mutation audit: ${error.message}`;dashboard._message.classList.add('control-error');renderControlFindings()}
+}
+setupIntegrityCenter();
+document.querySelector('[data-tab="integrity"]').addEventListener('click',()=>loadControlFindings());
